@@ -1,0 +1,28 @@
+[package]
+name = "cargo-lean-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/smiranga/lean-verify"
+homepage = "https://github.com/smiranga/lean-verify"
+description = "Cargo subcommand for formal Rust verification using abstract interpretation, SMT-LIB2, and Lean 4"
+readme = "../../README.md"
+keywords = ["lean", "verification", "formal-methods", "cargo-subcommand", "static-analysis"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing"]
+
+[lib]
+name = "lean_verify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cargo-lean-verify"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+cargo_metadata.workspace = true
+clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
