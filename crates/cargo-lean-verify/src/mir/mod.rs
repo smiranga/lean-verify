@@ -159,8 +159,12 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
             let unsafe_allowed = allow_unsafe_pending || allow_unsafe_depth > 0;
             if !unsafe_allowed {
                 for (needle, message) in unsupported {
-                    let target = if needle == "extern \"C\"" { trimmed } else { code.as_str() };
-                    if target.contains(needle) {
+                    let matched = match needle {
+                        "unsafe" | "transmute" => contains_keyword(&code, needle),
+                        "extern \"C\"" => trimmed.contains(needle),
+                        _ => code.contains(needle),
+                    };
+                    if matched {
                         result.issues.push(AnalysisIssue {
                             id: format!("{}:{}", path.display(), line_no),
                             message: message.to_owned(),
@@ -211,6 +215,23 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
         });
     }
     result
+}
+
+fn contains_keyword(haystack: &str, keyword: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(keyword) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || !haystack[..abs].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_idx = abs + keyword.len();
+        let after_ok = after_idx == haystack.len()
+            || !haystack[after_idx..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + keyword.len();
+    }
+    false
 }
 
 fn apply_callee_summaries(code: &str, summaries: &BTreeMap<String, FnSummary>, state: &mut AbstractInterpreter) {

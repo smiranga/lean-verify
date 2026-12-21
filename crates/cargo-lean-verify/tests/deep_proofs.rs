@@ -225,7 +225,8 @@ pub fn use_clamped(raw: i64) -> u8 {
 #[test]
 fn skips_fn_sigs_array_literals_io_read_cfg_test_and_annotated_unsafe() {
     let src = r#"
-pub fn digest_file(input: &[u8]) -> [u8; 32] {
+pub fn digest_file(input: &[u8], min_unsafe_refusal: f64, unsafe_refusal_rate: f64) -> [u8; 32] {
+    let _ = min_unsafe_refusal + unsafe_refusal_rate;
     let mut buf = [0u8; 32];
     let _ = file.read(&mut buf);
     buf
