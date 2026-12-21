@@ -35,6 +35,8 @@ struct ScopeSnapshot {
     borrows: HashMap<String, BorrowKind>,
     held_locks: Vec<String>,
     in_loop: bool,
+    if_guard: Option<String>,
+    early_exit: bool,
 }
 
 #[derive(Default)]
@@ -48,6 +50,8 @@ pub struct AbstractInterpreter {
     held_locks: Vec<String>,
     lock_edges: HashSet<(String, String)>,
     in_loop: bool,
+    if_guard: Option<String>,
+    early_exit: bool,
     scopes: Vec<ScopeSnapshot>,
 }
 
@@ -61,10 +65,12 @@ impl AbstractInterpreter {
         self.borrows.clear();
         self.held_locks.clear();
         self.in_loop = false;
+        self.if_guard = None;
+        self.early_exit = false;
         self.scopes.clear();
     }
 
-    pub fn push_scope_kind(&mut self, enters_loop: bool) {
+    pub fn push_scope_ex(&mut self, enters_loop: bool, if_guard: Option<String>) {
         self.scopes.push(ScopeSnapshot {
             values: self.values.clone(),
             arrays: self.arrays.clone(),
@@ -74,13 +80,26 @@ impl AbstractInterpreter {
             borrows: self.borrows.clone(),
             held_locks: self.held_locks.clone(),
             in_loop: self.in_loop,
+            if_guard: self.if_guard.clone(),
+            early_exit: self.early_exit,
         });
         if enters_loop {
             self.in_loop = true;
         }
+        self.if_guard = if_guard;
+        self.early_exit = false;
+    }
+
+    pub fn mark_early_exit(&mut self) {
+        self.early_exit = true;
+    }
+
+    pub fn add_assumption(&mut self, assumption: impl Into<String>) {
+        self.assumptions.push(assumption.into());
     }
 
     pub fn pop_scope(&mut self) {
+        let exited_guard = if self.early_exit { self.if_guard.clone() } else { None };
         if let Some(snapshot) = self.scopes.pop() {
             self.values = snapshot.values;
             self.arrays = snapshot.arrays;
@@ -90,6 +109,13 @@ impl AbstractInterpreter {
             self.borrows = snapshot.borrows;
             self.held_locks = snapshot.held_locks;
             self.in_loop = snapshot.in_loop;
+            self.if_guard = snapshot.if_guard;
+            self.early_exit = snapshot.early_exit;
+        }
+        if let Some(guard) = exited_guard
+            && let Some(negated) = negate_guard(&guard)
+        {
+            self.assumptions.push(negated);
         }
     }
     pub fn observe(&mut self, line: &str) -> bool {
@@ -308,6 +334,19 @@ impl AbstractInterpreter {
         self.held_locks.push(lock.to_owned());
         Ok(())
     }
+}
+
+fn negate_guard(cond: &str) -> Option<String> {
+    let c = cond.trim();
+    for (op, neg) in [("==", "!="), ("!=", "=="), ("<=", ">"), (">=", "<"), ("<", ">="), (">", "<=")] {
+        if let Some((l, r)) = c.split_once(op) {
+            return Some(format!("{} {neg} {}", l.trim(), r.trim()));
+        }
+    }
+    if let Some(inner) = c.strip_prefix('!') {
+        return Some(inner.trim().to_owned());
+    }
+    None
 }
 
 pub fn int_type_bounds(ty: &str) -> Option<(i128, i128)> {

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 mod abstract_interpreter;
 use abstract_interpreter::{AbstractInterpreter, BorrowKind};
 pub mod ir;
+pub mod rustc_mir;
 
 pub struct Analysis {
     pub obligations: Vec<VerificationObligation>,
@@ -97,6 +98,7 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
     let mut skip_depth: usize = 0;
     let mut allow_unsafe_pending = false;
     let mut allow_unsafe_depth: usize = 0;
+    let mut pending_requires: Vec<String> = Vec::new();
     let unsupported = [
         ("unsafe", "unsafe operations are outside the supported proof model"),
         ("asm!", "inline assembly has no supported semantics"),
@@ -139,6 +141,9 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
         if let Some(name) = extract_fn_name(&code) {
             current_function = Some(name.to_owned());
             abstract_state.reset();
+            for req in pending_requires.drain(..) {
+                abstract_state.add_assumption(req);
+            }
             if let Some(parameters) = code.split_once('(').and_then(|(_, rest)| rest.split_once(')')).map(|(params, _)| params) {
                 for parameter in parameters.split(',') {
                     let pieces = parameter.split(':').collect::<Vec<_>>();
@@ -149,8 +154,14 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
             }
         }
         let enters_loop = code.starts_with("for ") || code.starts_with("while ") || code.contains("loop {");
+        let if_guard = code.strip_prefix("if ")
+            .filter(|rest| !rest.starts_with("let "))
+            .and_then(|rest| rest.split_once('{').map(|(cond, _)| cond.trim().to_owned()));
         for i in 0..opens {
-            abstract_state.push_scope_kind(i == 0 && enters_loop);
+            abstract_state.push_scope_ex(i == 0 && enters_loop, if i == 0 { if_guard.clone() } else { None });
+        }
+        if code.starts_with("return ") || code == "return;" || code.starts_with("break") || code.starts_with("continue") || code.contains("panic!(") {
+            abstract_state.mark_early_exit();
         }
         if enters_loop && code.starts_with("for ") {
             abstract_state.observe_for_range(&code);
@@ -196,8 +207,15 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
             abstract_state.pop_scope();
         }
         let parsed = if let Some(value) = trimmed.strip_prefix("// @verify ") { Some((ObligationKind::Logical, value.to_owned())) }
-        else if let Some(value) = trimmed.strip_prefix("// @requires ") { Some((ObligationKind::Requires, value.to_owned())) }
-        else if let Some(value) = trimmed.strip_prefix("// @ensures ") { Some((ObligationKind::Ensures, value.to_owned())) }
+        else if let Some(value) = trimmed.strip_prefix("// @requires ") {
+            pending_requires.push(value.trim().to_owned());
+            abstract_state.add_assumption(value.trim());
+            continue;
+        }
+        else if let Some(value) = trimmed.strip_prefix("// @ensures ") {
+            let prop = abstract_state.assumptions().iter().rev().fold(value.trim().to_owned(), |g, a| format!("({a}) -> ({g})"));
+            Some((ObligationKind::Ensures, prop))
+        }
         else if let Some(value) = trimmed.strip_prefix("// @invariant ") { Some((ObligationKind::Invariant, value.to_owned())) }
         else if let Some(value) = trimmed.strip_prefix("// @verify-fn ") {
             let name = value.trim();
@@ -660,7 +678,7 @@ fn issue(id: &str, function: Option<&str>, source: &str, message: &str, line: us
         function: function.map(str::to_owned),
         source: source.to_owned(),
         unsupported: false,
-        blocking: false,
+        blocking: matches!(category, "refcell_borrow_conflict" | "deadlock_risk"),
         category: category.to_owned(),
         semantics: Some(format!("Requires proof of `{goal}`")),
         remediation: Some(remediation.to_owned()),

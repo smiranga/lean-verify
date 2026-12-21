@@ -256,3 +256,43 @@ mod tests {
     assert_eq!(analysis.issues[0].category, "unsupported_semantics");
     assert!(!analysis.issues[0].blocking, "unannotated unsafe should be non-blocking by default");
 }
+
+#[test]
+fn discharges_guard_clauses_and_requires_contracts_and_blocks_deadlocks() {
+    let guard_src = r#"
+pub fn safe_div_without_annotations(denom: i32, arr: &[i32], idx: usize) -> i32 {
+    if denom == 0 {
+        return 0;
+    }
+    if idx >= arr.len() {
+        return 0;
+    }
+    arr[idx] / denom
+}
+"#;
+    let guard_res = lean_verify::mir::analyze_source(Path::new("guards.rs"), guard_src);
+    assert!(guard_res.issues.is_empty(), "expected guard clauses to discharge division and indexing, got: {:?}", guard_res.issues);
+    assert_eq!(guard_res.abstractly_proven_by_category.get("nonzero_denominator").copied(), Some(1));
+    assert_eq!(guard_res.abstractly_proven_by_category.get("bounds_safe").copied(), Some(1));
+
+    let contract_src = r#"
+// @requires x > 0
+// @ensures x != 0
+pub fn with_requires(x: i32) -> i32 {
+    100 / x
+}
+"#;
+    let contract_res = lean_verify::mir::analyze_source(Path::new("contracts.rs"), contract_src);
+    assert!(contract_res.issues.is_empty(), "expected @requires to discharge division, got: {:?}", contract_res.issues);
+    assert_eq!(contract_res.obligations.len(), 1);
+    assert!(contract_res.obligations[0].proposition.contains("(x > 0) -> (x != 0)"));
+
+    let deadlock_src = r#"
+pub fn bad_lock() {
+    let _g1 = m.lock();
+    let _g2 = m.lock();
+}
+"#;
+    let deadlock_res = lean_verify::mir::analyze_source(Path::new("deadlock.rs"), deadlock_src);
+    assert!(deadlock_res.issues.iter().any(|i| i.category == "deadlock_risk" && i.blocking));
+}

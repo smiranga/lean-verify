@@ -27,6 +27,9 @@ struct Args {
     /// Fail the run if unannotated `unsafe`, `transmute`, `extern "C"`, or raw pointers are found.
     #[arg(long, default_value_t = false)]
     deny_unsafe: bool,
+    /// Treat all warnings (including unconfirmed checks and unsafe) as errors, like `clippy -D warnings`.
+    #[arg(long = "deny-warnings", short = 'D', default_value_t = false)]
+    deny_warnings: bool,
     /// Extra arguments forwarded to `cargo check`, for example `--all-targets` or `--features foo`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     cargo_args: Vec<String>,
@@ -53,7 +56,13 @@ fn main() -> Result<()> {
     }
     if args.emit_mir {
         let mir_artifacts = rustc::emit_mir_with_args(&metadata, &args.cargo_args)?;
-        println!("lean-verify: emitted {mir_artifacts} compiler MIR artifact(s)");
+        let mut total_mir_asserts = 0usize;
+        for mir_path in rustc::mir_files(&metadata) {
+            if let Ok(text) = std::fs::read_to_string(&mir_path) {
+                total_mir_asserts += mir::rustc_mir::parse_rustc_mir(&text).assert_sites.len();
+            }
+        }
+        println!("lean-verify: emitted {mir_artifacts} compiler MIR artifact(s) ({total_mir_asserts} MIR panic guard(s) parsed)");
     }
     let root = metadata.workspace_root.clone().into_std_path_buf();
     let lean_audit = lean::audit_lean_suites(&root);
@@ -182,7 +191,13 @@ fn main() -> Result<()> {
     if lean_missing && blocking_unproven > 0 {
         anyhow::bail!("Lean is not installed or is not available on PATH");
     }
-    if report.failures.is_empty() && blocking_unproven == 0 && !report.issues.iter().any(|issue| issue.blocking) { Ok(()) } else { anyhow::bail!("verification incomplete") }
+    let has_blocking = report.issues.iter().any(|issue| issue.blocking);
+    let has_any_issue = !report.issues.is_empty();
+    if report.failures.is_empty() && blocking_unproven == 0 && !has_blocking && (!args.deny_warnings || !has_any_issue) {
+        Ok(())
+    } else {
+        anyhow::bail!("verification incomplete")
+    }
 }
 
 fn obligation_category(obligation: &VerificationObligation) -> String {
