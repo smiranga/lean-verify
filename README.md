@@ -31,16 +31,19 @@ Run in any Cargo workspace just like `cargo clippy`:
 
 ```bash
 cargo lean-verify
+cargo lean-verify --workspace --verbose
 ```
 
 Common flags:
 
+- `--workspace` / `-p <package>` — verify all workspace members or a specific package (default: root package)
 - `--json` — emit the full `VerificationReport` as JSON for CI or AI agents
 - `--verbose` — include unconfirmed heuristic checks alongside confirmed/blocking findings
 - `--include-tests` — include `tests/`, `examples/`, and `benches/` targets
 - `--emit-mir` — opt-in `cargo rustc -- --emit=mir` artifact emission
 - `--lean <path>` — custom path to the `lean` executable (auto-detects `~/.elan/bin/lean`)
 - `--manifest-path <path>` — target a specific workspace `Cargo.toml`
+- `-D` / `--deny-warnings` — treat all warnings as errors (like `clippy -D warnings`)
 
 ## Contracts & Supported Checks
 
