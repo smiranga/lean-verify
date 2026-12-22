@@ -12,11 +12,27 @@ import RustTensor
 import RustAlgorithms
 import RustGguf
 import RustMatmul
+import RustMatrix
+import RustAttention
+import RustRope
+import RustLayerNorm
+import RustMoe
+import RustOptimizer
+import RustGradClip
+import RustLoss
+import RustLrSchedule
+import RustAmpScaling
+import RustPerplexity
+import RustActivation
 import RustParallelReduction
 import RustQuantization
 import RustReshape
 import RustSemantics
 import RustSoftmax
+import RustSoftmaxCore
+import RustMonteCarlo
+import RustUcb
+import RustKneserNey
 import RustStateMachine
 import RustTopK
 
