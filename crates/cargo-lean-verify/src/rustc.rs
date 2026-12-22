@@ -39,7 +39,6 @@ pub fn rust_files_with_options(metadata: &Metadata, cargo_args: &[String], inclu
 
 fn selected_packages<'a>(metadata: &'a Metadata, cargo_args: &[String]) -> Vec<&'a cargo_metadata::Package> {
     let mut requested = Vec::new();
-    let mut workspace_flag = false;
     let mut take_pkg = false;
     for arg in cargo_args {
         if take_pkg {
@@ -51,8 +50,6 @@ fn selected_packages<'a>(metadata: &'a Metadata, cargo_args: &[String]) -> Vec<&
             take_pkg = true;
         } else if let Some(pkg) = arg.strip_prefix("--package=") {
             requested.push(pkg);
-        } else if arg == "--workspace" || arg == "--all" {
-            workspace_flag = true;
         }
     }
     let members: Vec<&cargo_metadata::Package> = metadata
@@ -66,9 +63,8 @@ fn selected_packages<'a>(metadata: &'a Metadata, cargo_args: &[String]) -> Vec<&
             .filter(|p| requested.iter().any(|name| p.name == *name))
             .collect();
     }
-    if !workspace_flag && let Some(root) = metadata.root_package() {
-        return vec![root];
-    }
+    // Automatically scan all workspace members detected from Cargo.toml even when
+    // `--workspace` is not passed (unless `-p`/`--package` narrows the scope).
     members
 }
 

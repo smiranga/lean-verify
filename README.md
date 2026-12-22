@@ -36,7 +36,7 @@ cargo lean-verify --workspace --verbose
 
 Common flags:
 
-- `--workspace` / `-p <package>` — verify all workspace members or a specific package (default: root package)
+- `--workspace` / `-p <package>` — verify all workspace members (auto-detected from `Cargo.toml` by default) or narrow to a specific package
 - `--json` — emit the full `VerificationReport` as JSON for CI or AI agents
 - `--verbose` — include unconfirmed heuristic checks alongside confirmed/blocking findings
 - `--include-tests` — include `tests/`, `examples/`, and `benches/` targets
