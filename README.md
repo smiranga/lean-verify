@@ -41,7 +41,7 @@ Common flags:
 - `--verbose` — include unconfirmed heuristic checks alongside confirmed/blocking findings
 - `--include-tests` — include `tests/`, `examples/`, and `benches/` targets
 - `--emit-mir` — opt-in `cargo rustc -- --emit=mir` artifact emission
-- `--lean <path>` — custom path to the `lean` executable (auto-detects `~/.elan/bin/lean`)
+- `--lean <path>` — custom path to the `lean` executable (auto-detects `~/.elan/bin/lean`, Linux `/usr/bin` / `/usr/local/bin`, and macOS Homebrew)
 - `--manifest-path <path>` — target a specific workspace `Cargo.toml`
 - `-D` / `--deny-warnings` — treat all warnings as errors (like `clippy -D warnings`)
 

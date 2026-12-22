@@ -14,13 +14,24 @@ fn resolve_lean_command(lean_command: &str) -> PathBuf {
     if Command::new(lean_command).arg("--version").output().is_ok_and(|o| o.status.success()) {
         return PathBuf::from(lean_command);
     }
-    if lean_command == "lean"
-        && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-    {
-        for exe in ["lean.exe", "lean"] {
-            let candidate = PathBuf::from(&home).join(".elan").join("bin").join(exe);
-            if candidate.is_file() {
-                return candidate;
+    if lean_command == "lean" {
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            for exe in ["lean.exe", "lean"] {
+                let candidate = PathBuf::from(&home).join(".elan").join("bin").join(exe);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        for candidate in [
+            "/opt/homebrew/bin/lean",
+            "/usr/local/bin/lean",
+            "/usr/bin/lean",
+            "/home/linuxbrew/.linuxbrew/bin/lean",
+        ] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return path;
             }
         }
     }

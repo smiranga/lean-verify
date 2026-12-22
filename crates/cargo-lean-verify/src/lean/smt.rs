@@ -3,14 +3,26 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use std::path::PathBuf;
+
 /// Pure-Rust SMT-LIB2 client (no C++ FFI/linking). Uses an external `z3` or
-/// `cvc5` binary over stdin if installed on PATH.
-pub fn find_solver() -> Option<(&'static str, &'static [&'static str])> {
-    if Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()) {
-        return Some(("z3", &["-smt2", "-in"]));
-    }
-    if Command::new("cvc5").arg("--version").output().is_ok_and(|o| o.status.success()) {
-        return Some(("cvc5", &["--lang", "smt2"]));
+/// `cvc5` binary over stdin if installed on PATH (or Linux / macOS paths).
+pub fn find_solver() -> Option<(PathBuf, &'static [&'static str])> {
+    for (bin, args) in [
+        ("z3", &["-smt2", "-in"][..]),
+        ("/opt/homebrew/bin/z3", &["-smt2", "-in"][..]),
+        ("/usr/local/bin/z3", &["-smt2", "-in"][..]),
+        ("/usr/bin/z3", &["-smt2", "-in"][..]),
+        ("/home/linuxbrew/.linuxbrew/bin/z3", &["-smt2", "-in"][..]),
+        ("cvc5", &["--lang", "smt2"][..]),
+        ("/opt/homebrew/bin/cvc5", &["--lang", "smt2"][..]),
+        ("/usr/local/bin/cvc5", &["--lang", "smt2"][..]),
+        ("/usr/bin/cvc5", &["--lang", "smt2"][..]),
+        ("/home/linuxbrew/.linuxbrew/bin/cvc5", &["--lang", "smt2"][..]),
+    ] {
+        if Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return Some((PathBuf::from(bin), args));
+        }
     }
     None
 }
