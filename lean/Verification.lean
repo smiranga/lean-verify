@@ -6,6 +6,7 @@ import RustCpu
 import RustEquivalence
 import RustMemory
 import RustRam
+import RustResources
 import RustOptionResult
 import RustTensor
 import RustAlgorithms

@@ -296,3 +296,24 @@ pub fn bad_lock() {
     let deadlock_res = lean_verify::mir::analyze_source(Path::new("deadlock.rs"), deadlock_src);
     assert!(deadlock_res.issues.iter().any(|i| i.category == "deadlock_risk" && i.blocking));
 }
+
+#[test]
+fn detects_explicit_panics_poisoned_locks_oom_io_and_rayon_panics() {
+    let src = r#"
+pub fn risky_ops(n: usize) {
+    let _v = Vec::with_capacity(n);
+    let _g = mutex.lock().unwrap();
+    let _out = Command::new("ls").output().unwrap();
+    items.par_iter().for_each(|x| { let _ = x.checked_add(1).unwrap(); });
+    if n == 0 {
+        panic!("boom");
+    }
+}
+"#;
+    let res = lean_verify::mir::analyze_source(Path::new("resources.rs"), src);
+    assert!(res.issues.iter().any(|i| i.category == "unchecked_oom_risk"));
+    assert!(res.issues.iter().any(|i| i.category == "poisoned_lock_unwrap"));
+    assert!(res.issues.iter().any(|i| i.category == "resource_panic_risk"));
+    assert!(res.issues.iter().any(|i| i.category == "rayon_panic_risk"));
+    assert!(res.issues.iter().any(|i| i.category == "explicit_panic_path"));
+}
