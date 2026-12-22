@@ -156,6 +156,16 @@ pub struct LeanSuiteAudit {
     pub holes: Vec<String>,
 }
 
+/// Queries the Lean 4 kernel executable version (`lean --version`).
+pub fn kernel_version(lean_executable: &str) -> Option<String> {
+    let resolved = resolve_lean_command(lean_executable);
+    let out = std::process::Command::new(resolved).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).lines().next().map(|s| s.trim().to_owned())
+}
+
 /// Scans `lean/`, `lean_workspace/`, and `verification/lean4/` for `.lean`
 /// files, counts proved `theorem`/`lemma` declarations, and flags `sorry`,
 /// `axiom`, or `admit` holes without requiring `lean` on PATH.

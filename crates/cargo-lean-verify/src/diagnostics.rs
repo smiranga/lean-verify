@@ -114,6 +114,32 @@ pub fn print_report_with_options(report: &VerificationReport, verbose: bool) {
     if tcb_count > 0 || verbose {
         println!("  TCB boundary: {tcb_count} item(s) (unsafe/FFI/raw-pointer/proof-hole)");
     }
+    if !report.compiler_config.rustc_version.is_empty() {
+        let lean_ver = report.compiler_config.lean_version.as_deref().unwrap_or("not invoked");
+        println!(
+            "  Toolchain: {} | {} | target={} | profile={}",
+            report.compiler_config.rustc_version,
+            lean_ver,
+            report.compiler_config.target_triple,
+            report.compiler_config.profile
+        );
+    }
+    if !report.proven_claims.is_empty() || !report.assumptions.is_empty() || !report.unchecked_boundaries.is_empty() {
+        println!(
+            "  Claims & boundaries: {} proven | {} assumption(s) | {} unchecked boundary/boundaries",
+            report.proven_claims.len(),
+            report.assumptions.len(),
+            report.unchecked_boundaries.len()
+        );
+        if verbose {
+            for a in report.assumptions.iter().take(10) {
+                println!("    assumption: {a}");
+            }
+            for b in report.unchecked_boundaries.iter().take(10) {
+                println!("    unchecked:  {b}");
+            }
+        }
+    }
     println!("  {failed} failed");
 }
 

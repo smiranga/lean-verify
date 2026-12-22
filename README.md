@@ -83,3 +83,10 @@ The `lean/` directory is organized into domain suites (zero `sorry`/`admit`/`axi
 - **`lean/RustAlgorithms/` (`RustAlgorithms.lean`)** — sorting/binary-search/graph algorithms, Monte Carlo, UCB, probability, Kalman filter, and GGUF.
 - **`lean/RustFinance/` (`RustFinance.lean`)** — loan amortization, compounding monotonicity, and share dilution/buybacks.
 - **`lean/RustGuard/` (`RustGuard.lean`)** — fenced secret zeroization, unconditional bounds-checked redzone canary preservation, poisoned-slot quarantine, capability-drop lattice, path-traversal sanitizer, bounded 64-bit nonces, intra-window anti-replay, and auth-trace invariants.
+
+## Threat Model
+
+- **In-scope:** `unsafe` Rust UB traps (`assume_init`, `mem::zeroed`, `get_unchecked`, `unchecked_*`, dropped-pointer reuse, unaligned/OOB volatile MMIO), arithmetic/bounds/cast/concurrency bugs, security/protocol/TLS/port/wallet/WebRTC guards, and Lean proof holes (`sorry`, `admit`, `axiom`).
+- **Trusted Computing Base (TCB):** `rustc` + LLVM codegen, the Lean 4 kernel, OS/hardware, and external `extern "C"` FFI libraries.
+- **Explicit assumptions & unchecked boundaries:** `// @requires`, `// @allow-unsafe`, and `// SAFETY:` annotations are recorded as assumptions in output summaries and `--jsonl`; `unsafe`, `asm!`, `transmute`, `extern "C"`, and raw pointers (`*mut`, `*const`) are tracked as unchecked boundaries.
+- **Out-of-scope:** hardware side channels (Spectre, cache timing, cold-boot DRAM), physical tampering, and compiler/LLVM backend miscompilations.

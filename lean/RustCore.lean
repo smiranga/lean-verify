@@ -5,3 +5,4 @@ import RustCore.RustEquivalence
 import RustCore.RustSemantics
 import RustCore.RustStateMachine
 import RustCore.RustTypes
+import RustCore.RustMirModel

@@ -1,4 +1,4 @@
-use crate::core::CompilerDiagnostic;
+use crate::core::{CompilerConfig, CompilerDiagnostic};
 use anyhow::{Context, Result};
 use cargo_metadata::{Metadata, MetadataCommand, TargetKind};
 use serde_json::Value;
@@ -10,6 +10,46 @@ use std::process::{Command, Stdio};
 
 pub fn metadata(manifest_path: &Path) -> Result<Metadata> {
     Ok(MetadataCommand::new().manifest_path(manifest_path).exec()?)
+}
+
+/// Captures exact `rustc` version, host/target triple, build profile, forwarded
+/// Cargo flags, and `Cargo.lock` blake3 hash for verification provenance.
+pub fn capture_compiler_config(metadata: &Metadata, cargo_args: &[String], lean_version: Option<String>) -> CompilerConfig {
+    let vv = Command::new("rustc")
+        .arg("-Vv")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let rustc_version = vv.lines().next().unwrap_or("rustc (unknown)").trim().to_owned();
+    let host_triple = vv
+        .lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .unwrap_or("unknown")
+        .trim()
+        .to_owned();
+    let target_triple = cargo_args
+        .windows(2)
+        .find_map(|w| if w[0] == "--target" { Some(w[1].clone()) } else { None })
+        .or_else(|| cargo_args.iter().find_map(|a| a.strip_prefix("--target=").map(str::to_owned)))
+        .unwrap_or(host_triple);
+    let profile = if cargo_args.iter().any(|a| a == "--release") {
+        "release".to_owned()
+    } else {
+        "dev".to_owned()
+    };
+    let lock_path = metadata.workspace_root.as_std_path().join("Cargo.lock");
+    let cargo_lock_hash = fs::read(&lock_path).ok().map(|bytes| blake3::hash(&bytes).to_hex().to_string());
+    CompilerConfig {
+        rustc_version,
+        lean_version,
+        target_triple,
+        profile,
+        cargo_args: cargo_args.to_vec(),
+        cargo_lock_hash,
+        mir_hash: None,
+    }
 }
 
 pub fn rust_files(metadata: &Metadata) -> Vec<PathBuf> {

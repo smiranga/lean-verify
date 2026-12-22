@@ -13,6 +13,7 @@ pub struct Analysis {
     pub issues: Vec<AnalysisIssue>,
     pub abstractly_proven: usize,
     pub abstractly_proven_by_category: BTreeMap<String, usize>,
+    pub assumptions: Vec<String>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -26,7 +27,7 @@ pub fn analyze(path: &Path) -> Analysis {
 }
 
 pub fn analyze_with_options(path: &Path, opts: AnalyzeOptions) -> Analysis {
-    let Ok(source) = fs::read_to_string(path) else { return Analysis { obligations: Vec::new(), issues: Vec::new(), abstractly_proven: 0, abstractly_proven_by_category: BTreeMap::new() } };
+    let Ok(source) = fs::read_to_string(path) else { return Analysis { obligations: Vec::new(), issues: Vec::new(), abstractly_proven: 0, abstractly_proven_by_category: BTreeMap::new(), assumptions: Vec::new() } };
     analyze_source_with_options(path, &source, opts)
 }
 
@@ -92,7 +93,7 @@ pub fn analyze_source(path: &Path, source: &str) -> Analysis {
 }
 
 pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptions) -> Analysis {
-    let mut result = Analysis { obligations: Vec::new(), issues: Vec::new(), abstractly_proven: 0, abstractly_proven_by_category: BTreeMap::new() };
+    let mut result = Analysis { obligations: Vec::new(), issues: Vec::new(), abstractly_proven: 0, abstractly_proven_by_category: BTreeMap::new(), assumptions: Vec::new() };
     let path_str = path.to_string_lossy();
     if path_str.contains("uniffi-rs")
         || path_str.contains("uniffi_rs")
@@ -136,6 +137,10 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
         }
         if trimmed.contains("@allow-unsafe") || trimmed.contains("allow(unsafe_code)") {
             allow_unsafe_pending = true;
+            result.assumptions.push(format!("{}:{}: @allow-unsafe boundary", path.display(), line_no));
+        }
+        if let Some(safety_note) = trimmed.strip_prefix("// SAFETY:").or_else(|| trimmed.strip_prefix("// safety:")) {
+            result.assumptions.push(format!("{}:{}: SAFETY:{}", path.display(), line_no, safety_note.trim()));
         }
         let opens = code.matches('{').count();
         let closes = code.matches('}').count();
@@ -254,6 +259,7 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
         else if let Some(value) = trimmed.strip_prefix("// @requires ") {
             pending_requires.push(value.trim().to_owned());
             abstract_state.add_assumption(value.trim());
+            result.assumptions.push(format!("{}:{}: @requires {}", path.display(), line_no, value.trim()));
             continue;
         }
         else if let Some(value) = trimmed.strip_prefix("// @ensures ") {

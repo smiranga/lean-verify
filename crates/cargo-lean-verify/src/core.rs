@@ -45,6 +45,24 @@ pub struct CompilerDiagnostic {
     pub rendered: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompilerConfig {
+    pub rustc_version: String,
+    pub lean_version: Option<String>,
+    pub target_triple: String,
+    pub profile: String,
+    pub cargo_args: Vec<String>,
+    pub cargo_lock_hash: Option<String>,
+    pub mir_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreatModelSummary {
+    pub tcb: Vec<String>,
+    pub in_scope: Vec<String>,
+    pub out_of_scope: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationReport {
     pub obligations: usize,
@@ -57,4 +75,14 @@ pub struct VerificationReport {
     pub unproven_examples: Vec<String>,
     pub failures: Vec<String>,
     pub issues: Vec<AnalysisIssue>,
+    #[serde(default)]
+    pub compiler_config: CompilerConfig,
+    #[serde(default)]
+    pub proven_claims: Vec<String>,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub unchecked_boundaries: Vec<String>,
+    #[serde(default)]
+    pub threat_model: ThreatModelSummary,
 }

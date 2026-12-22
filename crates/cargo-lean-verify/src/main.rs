@@ -1,8 +1,9 @@
 use anyhow::Result;
 use clap::Parser;
-use lean_verify::core::{AnalysisIssue, VerificationObligation, VerificationReport};
+use lean_verify::core::{AnalysisIssue, ThreatModelSummary, VerificationObligation, VerificationReport};
 use lean_verify::{cache, contract, diagnostics, lean, mir, rustc, vcg};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -18,6 +19,9 @@ struct Args {
     /// Print the full verification report as JSON for agents and CI.
     #[arg(long, default_value_t = false)]
     json: bool,
+    /// Append the verification summary and claims/boundaries record as JSONL to `<path>`.
+    #[arg(long)]
+    jsonl: Option<PathBuf>,
     /// Include `tests/`, `examples/`, and `benches/` targets in analysis.
     #[arg(long, default_value_t = false)]
     include_tests: bool,
@@ -54,19 +58,27 @@ fn main() -> Result<()> {
     if !compiled {
         anyhow::bail!("cargo check failed; verification was not started");
     }
+    let mut compiler_config = rustc::capture_compiler_config(
+        &metadata,
+        &args.cargo_args,
+        lean::kernel_version(&args.lean),
+    );
     if args.emit_mir {
         let mir_artifacts = rustc::emit_mir_with_args(&metadata, &args.cargo_args)?;
         let mut total_mir_asserts = 0usize;
         let mut total_mir_bbs = 0usize;
         let mut total_mir_drops = 0usize;
+        let mut mir_hasher = blake3::Hasher::new();
         for mir_path in rustc::mir_files(&metadata) {
             if let Ok(text) = std::fs::read_to_string(&mir_path) {
+                mir_hasher.update(text.as_bytes());
                 let summary = mir::rustc_mir::parse_rustc_mir(&text);
                 total_mir_asserts += summary.assert_sites.len();
                 total_mir_bbs += summary.basic_blocks;
                 total_mir_drops += summary.drop_terminators;
             }
         }
+        compiler_config.mir_hash = Some(mir_hasher.finalize().to_hex().to_string());
         println!("lean-verify: emitted {mir_artifacts} compiler MIR artifact(s) ({total_mir_bbs} basic block(s), {total_mir_asserts} panic guard(s), {total_mir_drops} drop terminator(s))");
     }
     let root = metadata.workspace_root.clone().into_std_path_buf();
@@ -77,13 +89,13 @@ fn main() -> Result<()> {
     let cache = cache::Cache::new(cache::default_cache_path(&root))?;
     let mut obligations = Vec::new();
     let mut issues = Vec::new();
-    for hole in lean_audit.holes {
+    for hole in &lean_audit.holes {
         issues.push(AnalysisIssue {
             id: hole.clone(),
             message: "Lean proof suite contains an unproven hole (`sorry`, `admit`, or `axiom`)".to_owned(),
             line: 0,
             function: None,
-            source: hole,
+            source: hole.clone(),
             unsupported: false,
             blocking: true,
             category: "lean_proof_hole".to_owned(),
@@ -93,6 +105,7 @@ fn main() -> Result<()> {
     }
     let mut abstractly_proven = 0;
     let mut abstractly_proven_by_category = BTreeMap::new();
+    let mut assumptions = Vec::new();
     let analyze_opts = mir::AnalyzeOptions {
         include_tests: args.include_tests,
         deny_unsafe: args.deny_unsafe,
@@ -101,12 +114,65 @@ fn main() -> Result<()> {
         let analysis = mir::analyze_with_options(&file, analyze_opts);
         obligations.extend(analysis.obligations.into_iter().map(contract::normalize));
         issues.extend(analysis.issues);
+        assumptions.extend(analysis.assumptions);
         abstractly_proven += analysis.abstractly_proven;
         for (category, count) in analysis.abstractly_proven_by_category { *abstractly_proven_by_category.entry(category).or_default() += count; }
     }
     let groups = vcg::group_compatible(obligations);
     let total = groups.iter().map(Vec::len).sum();
-    let mut report = VerificationReport { obligations: total, checked: 0, cached: 0, abstractly_proven, abstractly_proven_by_category, unproven: 0, unproven_by_category: BTreeMap::new(), unproven_examples: Vec::new(), failures: Vec::new(), issues };
+    let unchecked_boundaries: Vec<String> = issues
+        .iter()
+        .filter(|i| {
+            i.unsupported
+                || matches!(
+                    i.category.as_str(),
+                    "lean_proof_hole" | "uninit_ub_risk" | "unchecked_ub_risk" | "dropped_ptr_reuse" | "mmio_volatile_bounds_risk"
+                )
+        })
+        .map(|i| format!("{} [{}]: {}", i.id, i.category, i.message))
+        .collect();
+    let mut proven_claims: Vec<String> = abstractly_proven_by_category
+        .iter()
+        .map(|(cat, count)| format!("abstract_interp:{cat}={count}"))
+        .collect();
+    if lean_audit.theorems > 0 && lean_audit.holes.is_empty() {
+        proven_claims.push(format!("lean_suite:{} theorems (0 holes)", lean_audit.theorems));
+    }
+    let threat_model = ThreatModelSummary {
+        tcb: vec![
+            "rustc + LLVM codegen".to_owned(),
+            "Lean 4 kernel".to_owned(),
+            "OS / hardware & extern \"C\" FFI".to_owned(),
+        ],
+        in_scope: vec![
+            "unsafe Rust UB traps".to_owned(),
+            "arithmetic/bounds/cast/concurrency invariants".to_owned(),
+            "security/crypto/TLS/port/wallet/WebRTC guards".to_owned(),
+            "Lean proof holes".to_owned(),
+        ],
+        out_of_scope: vec![
+            "hardware side channels (Spectre/timing)".to_owned(),
+            "LLVM backend miscompilations".to_owned(),
+            "unverified external dependencies".to_owned(),
+        ],
+    };
+    let mut report = VerificationReport {
+        obligations: total,
+        checked: 0,
+        cached: 0,
+        abstractly_proven,
+        abstractly_proven_by_category,
+        unproven: 0,
+        unproven_by_category: BTreeMap::new(),
+        unproven_examples: Vec::new(),
+        failures: Vec::new(),
+        issues,
+        compiler_config,
+        proven_claims,
+        assumptions,
+        unchecked_boundaries,
+        threat_model,
+    };
     let mut lean_pending = Vec::new();
     for group in groups {
         let representative = &group[0];
@@ -187,6 +253,20 @@ fn main() -> Result<()> {
                 }
             }
         }
+    }
+    if report.checked > 0 {
+        report.proven_claims.push(format!("lean_kernel:{} obligation(s)", report.checked));
+    }
+    if report.cached > 0 {
+        report.proven_claims.push(format!("lean_cached:{} obligation(s)", report.cached));
+    }
+    if let Some(jsonl_path) = &args.jsonl {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(jsonl_path)?;
+        serde_json::to_writer(&mut file, &report)?;
+        writeln!(file)?;
     }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
