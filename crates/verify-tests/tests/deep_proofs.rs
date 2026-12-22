@@ -317,3 +317,61 @@ pub fn risky_ops(n: usize) {
     assert!(res.issues.iter().any(|i| i.category == "rayon_panic_risk"));
     assert!(res.issues.iter().any(|i| i.category == "explicit_panic_path"));
 }
+
+#[test]
+fn end_to_end_cli_passes_clean_crate_and_fails_blocking_bug() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest = dir.path().join("Cargo.toml");
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    std::fs::write(
+        &manifest,
+        "[package]\nname = \"e2e_sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+
+    std::fs::write(
+        src_dir.join("lib.rs"),
+        "pub fn safe_div(x: i32, d: i32) -> i32 {\n    if d == 0 { return 0; }\n    x / d\n}\n",
+    )
+    .expect("write clean lib.rs");
+
+    let workspace_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .join("Cargo.toml");
+
+    let pass = std::process::Command::new("cargo")
+        .args(["run", "--quiet", "--manifest-path"])
+        .arg(&workspace_manifest)
+        .args(["--bin", "cargo-lean-verify", "--", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--json")
+        .output()
+        .expect("run cargo-lean-verify on clean crate");
+    assert!(
+        pass.status.success(),
+        "expected clean crate to pass, stderr: {}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&pass.stdout);
+    assert!(stdout.contains("\"abstractly_proven\": 1"), "expected 1 abstractly proven, got: {stdout}");
+
+    std::fs::write(
+        src_dir.join("lib.rs"),
+        "pub fn bad_borrow() {\n    let c = std::cell::RefCell::new(1);\n    let _a = c.borrow();\n    let _b = c.borrow_mut();\n}\n",
+    )
+    .expect("write buggy lib.rs");
+
+    let fail = std::process::Command::new("cargo")
+        .args(["run", "--quiet", "--manifest-path"])
+        .arg(&workspace_manifest)
+        .args(["--bin", "cargo-lean-verify", "--", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .expect("run cargo-lean-verify on buggy crate");
+    assert!(!fail.status.success(), "expected RefCell borrow conflict to fail CLI run");
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("refcell_borrow_conflict"), "expected refcell_borrow_conflict diagnostic, got: {stderr}");
+}

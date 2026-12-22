@@ -161,7 +161,7 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
         for i in 0..opens {
             abstract_state.push_scope_ex(i == 0 && enters_loop, if i == 0 { if_guard.clone() } else { None });
         }
-        if code.starts_with("return ") || code == "return;" || code.starts_with("break") || code.starts_with("continue") || code.contains("panic!(") {
+        if code.contains("return ") || code.contains("return;") || code.starts_with("break") || code.starts_with("continue") || code.contains("panic!(") {
             abstract_state.mark_early_exit();
         }
         if enters_loop && code.starts_with("for ") {
