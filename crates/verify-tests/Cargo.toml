@@ -1,0 +1,9 @@
+[package]
+name = "verify-tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dev-dependencies]
+lean_verify = { package = "cargo-lean-verify", path = "../cargo-lean-verify" }
+tempfile.workspace = true
