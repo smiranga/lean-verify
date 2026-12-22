@@ -53,6 +53,9 @@ fn logical_statements(source: &str) -> Vec<(usize, String)> {
             out.push((idx + 1, trimmed.to_owned()));
             continue;
         }
+        if trimmed.starts_with("//") {
+            continue;
+        }
         if buf.is_empty() {
             start_line = idx + 1;
         } else {
