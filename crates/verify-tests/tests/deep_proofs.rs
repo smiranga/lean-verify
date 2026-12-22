@@ -375,3 +375,31 @@ fn end_to_end_cli_passes_clean_crate_and_fails_blocking_bug() {
     let stderr = String::from_utf8_lossy(&fail.stderr);
     assert!(stderr.contains("refcell_borrow_conflict"), "expected refcell_borrow_conflict diagnostic, got: {stderr}");
 }
+
+#[test]
+fn proves_kalman_filter_and_embedding_rust_invariants() {
+    let src = r#"
+pub fn kalman_and_embed(p_pred: i32, r_meas: i32, cos_sim: i32, seq_len: usize, idx: usize) -> i32 {
+    let s = p_pred + r_meas;
+    if s == 0 {
+        return 0;
+    }
+    let gain = p_pred / s;
+    let mut angle = 0;
+    if cos_sim >= -1 && cos_sim <= 1 {
+        angle = cos_sim.acos();
+    }
+    let emb = [1, 2, 3, 4];
+    if idx < emb.len() && seq_len > 0 {
+        let pooled = emb[idx] / seq_len;
+        return gain + angle + pooled;
+    }
+    gain + angle
+}
+"#;
+    let analysis = lean_verify::mir::analyze_source(Path::new("kalman_embed.rs"), src);
+    assert!(analysis.issues.is_empty(), "expected guarded Kalman & embedding code to discharge, got: {:?}", analysis.issues);
+    assert_eq!(analysis.abstractly_proven_by_category.get("nonzero_denominator").copied(), Some(2));
+    assert_eq!(analysis.abstractly_proven_by_category.get("domain_safe").copied(), Some(1));
+    assert_eq!(analysis.abstractly_proven_by_category.get("bounds_safe").copied(), Some(1));
+}

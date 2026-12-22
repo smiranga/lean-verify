@@ -24,6 +24,14 @@ import RustLrSchedule
 import RustAmpScaling
 import RustPerplexity
 import RustActivation
+import RustDataMix
+import RustLora
+import RustNSteps
+import RustLoanAmortization
+import RustCompounding
+import RustProbability
+import RustKalman
+import RustEmbeddings
 import RustParallelReduction
 import RustQuantization
 import RustReshape

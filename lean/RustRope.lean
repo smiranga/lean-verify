@@ -5,8 +5,12 @@ theorem rope_pair_in_bounds (p halfDim : Nat) (hp : p < halfDim) :
     2 * p + 1 < 2 * halfDim := by
   omega
 
-/-- Positive RoPE base frequency `theta > 0` avoids `0^exp` / `log(0)`. -/
-theorem rope_theta_nonzero (theta : Nat) (h : theta > 0) : theta ≠ 0 := by
+/-- Disjointness of RoPE even/odd rotation slots: `2 * p1 ≠ 2 * p2 + 1` for all `p1, p2`. -/
+theorem rope_even_odd_disjoint (p1 p2 : Nat) : 2 * p1 ≠ 2 * p2 + 1 := by
+  omega
+
+/-- Injectivity of RoPE pair indexing: distinct pairs never collide on the same slot. -/
+theorem rope_pair_injective (p1 p2 : Nat) (h : 2 * p1 = 2 * p2) : p1 = p2 := by
   omega
 
 /-- Even-dimension check guarantees exact pairing without remainder. -/
