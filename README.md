@@ -32,6 +32,8 @@ Run in any Cargo workspace just like `cargo clippy`:
 ```bash
 cargo lean-verify
 cargo lean-verify --workspace --verbose
+cargo lean-verify --json > report.json
+cargo lean-verify --jsonl report.jsonl
 ```
 
 Common flags:
