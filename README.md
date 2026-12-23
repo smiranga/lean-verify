@@ -37,7 +37,8 @@ cargo lean-verify --workspace --verbose
 Common flags:
 
 - `--workspace` / `-p <package>` — verify all workspace members (auto-detected from `Cargo.toml` and omitted sub-crates on disk by default) or narrow to a specific package
-- `--json` — emit the full `VerificationReport` as JSON for CI or AI agents
+- `--json` — print the full `VerificationReport` JSON to stdout (save via `cargo lean-verify --json > report.json`)
+- `--jsonl <path>` — append the `VerificationReport` (claims, assumptions, boundaries, toolchain provenance) as a JSONL line to `<path>` (e.g. `cargo lean-verify --jsonl report.jsonl`)
 - `--verbose` — include unconfirmed heuristic checks alongside confirmed/blocking findings
 - `--include-tests` — include `tests/`, `examples/`, and `benches/` targets
 - `--emit-mir` — opt-in `cargo rustc -- --emit=mir` artifact emission
