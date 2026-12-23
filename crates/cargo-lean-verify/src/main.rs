@@ -28,6 +28,9 @@ struct Args {
     /// Print all low-signal heuristic issues instead of only blocking and high-signal findings.
     #[arg(long, default_value_t = false)]
     verbose: bool,
+    /// Print only failed checks and blocking errors (omits passing and unproven sections).
+    #[arg(long, default_value_t = false)]
+    failed_only: bool,
     /// Fail the run if unannotated `unsafe`, `transmute`, `extern "C"`, or raw pointers are found.
     #[arg(long, default_value_t = false)]
     deny_unsafe: bool,
@@ -269,7 +272,15 @@ fn main() -> Result<()> {
         writeln!(file)?;
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        if args.failed_only {
+            let mut filtered = report.clone();
+            filtered.issues.retain(|issue| issue.blocking);
+            println!("{}", serde_json::to_string_pretty(&filtered)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+    } else if args.failed_only {
+        diagnostics::print_report_failed_only(&report);
     } else {
         diagnostics::print_report_with_options(&report, args.verbose);
     }

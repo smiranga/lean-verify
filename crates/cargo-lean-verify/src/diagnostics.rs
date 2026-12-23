@@ -55,6 +55,124 @@ fn is_confirmed_issue(issue: &AnalysisIssue) -> bool {
         )
 }
 
+pub fn format_summary(report: &VerificationReport, suppressed: usize, verbose: bool) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let verified = report.checked + report.cached + report.abstractly_proven;
+    let failed = report.failures.len() + report.issues.iter().filter(|issue| issue.blocking).count();
+    let unproven = report.unproven + report.obligations.saturating_sub(verified + failed + report.unproven);
+    let tcb_count = report
+        .issues
+        .iter()
+        .filter(|i| i.unsupported || i.category == "lean_proof_hole")
+        .count();
+
+    let _ = writeln!(out, "Verification summary:\n");
+
+    // Pass (✓)
+    let _ = writeln!(out, "  \u{2713} Pass: {verified} verified");
+    let _ = writeln!(out, "    {} by abstract interpretation", report.abstractly_proven);
+    for (category, count) in &report.abstractly_proven_by_category {
+        let _ = writeln!(out, "      {category}: {count}");
+    }
+    if !report.proven_claims.is_empty() || verbose {
+        let _ = writeln!(out, "    {} proven claim(s)", report.proven_claims.len());
+    }
+
+    // Failed (✗)
+    let _ = writeln!(out, "  \u{2717} Failed: {failed} failed");
+    if verbose {
+        let confirmed: Vec<&AnalysisIssue> = report.issues.iter().filter(|i| is_confirmed_issue(i)).collect();
+        if !confirmed.is_empty() {
+            let _ = writeln!(out, "    Confirmed issues ({}):", confirmed.len());
+            for issue in confirmed {
+                let level = if issue.blocking { "error" } else { "warning" };
+                let _ = writeln!(
+                    out,
+                    "      {level}[{}]: {} ({}:{})",
+                    issue.category, issue.message, issue.id, issue.line
+                );
+            }
+        }
+    }
+
+    // Unproven (?)
+    let _ = writeln!(out, "  ? Unproven: {unproven} unproven");
+    if verbose {
+        for (category, count) in &report.unproven_by_category {
+            let _ = writeln!(out, "    {category}: {count}");
+        }
+        if !report.unproven_examples.is_empty() {
+            let _ = writeln!(out, "    Unproven details ({}):", report.unproven_examples.len());
+            for example in &report.unproven_examples {
+                let _ = writeln!(out, "      {example}");
+            }
+        }
+    } else if suppressed > 0 {
+        let _ = writeln!(
+            out,
+            "    {suppressed} unconfirmed heuristic checks omitted (pass `--verbose` or `--json` to inspect)"
+        );
+    }
+    if tcb_count > 0 || verbose {
+        let _ = writeln!(
+            out,
+            "    TCB boundary: {tcb_count} item(s) (unsafe/FFI/raw-pointer/proof-hole)"
+        );
+    }
+    if !report.assumptions.is_empty() || !report.unchecked_boundaries.is_empty() || verbose {
+        let _ = writeln!(
+            out,
+            "    {} assumption(s) | {} unchecked boundary/boundaries",
+            report.assumptions.len(),
+            report.unchecked_boundaries.len()
+        );
+        if verbose {
+            for a in report.assumptions.iter().take(10) {
+                let _ = writeln!(out, "      assumption: {a}");
+            }
+            for b in report.unchecked_boundaries.iter().take(10) {
+                let _ = writeln!(out, "      unchecked:  {b}");
+            }
+        }
+    }
+
+    if !report.compiler_config.rustc_version.is_empty() {
+        let lean_ver = report.compiler_config.lean_version.as_deref().unwrap_or("not invoked");
+        let _ = writeln!(
+            out,
+            "  Toolchain: {} | {} | target={} | profile={}",
+            report.compiler_config.rustc_version,
+            lean_ver,
+            report.compiler_config.target_triple,
+            report.compiler_config.profile
+        );
+    }
+
+    out
+}
+
+pub fn format_failed_summary(report: &VerificationReport) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let failed = report.failures.len() + report.issues.iter().filter(|issue| issue.blocking).count();
+    let _ = writeln!(out, "Verification summary:\n");
+    let _ = writeln!(out, "  \u{2717} Failed: {failed} failed");
+    out
+}
+
+pub fn print_report_failed_only(report: &VerificationReport) {
+    for issue in report.issues.iter().filter(|issue| issue.blocking) {
+        eprint!("{}", format_issue(issue));
+    }
+    for failure in &report.failures {
+        eprintln!("error: {failure}");
+    }
+    print!("{}", format_failed_summary(report));
+}
+
 pub fn print_report_with_options(report: &VerificationReport, verbose: bool) {
     println!("\nLean Verify\n");
     println!("  Checking function contracts...");
@@ -75,78 +193,14 @@ pub fn print_report_with_options(report: &VerificationReport, verbose: bool) {
     for failure in &report.failures {
         eprintln!("error: {failure}");
     }
-    let verified = report.checked + report.cached + report.abstractly_proven;
-    let failed = report.failures.len() + report.issues.iter().filter(|issue| issue.blocking).count();
-    let unproven = report.unproven + report.obligations.saturating_sub(verified + failed + report.unproven);
-    println!("Verification summary:\n");
-    println!("  {verified} verified");
-    println!("    {} by abstract interpretation", report.abstractly_proven);
-    for (category, count) in &report.abstractly_proven_by_category {
-        println!("      {category}: {count}");
-    }
-    if verbose {
-        println!("  {unproven} unproven");
-        for (category, count) in &report.unproven_by_category {
-            println!("    {category}: {count}");
-        }
-        if !report.unproven_examples.is_empty() {
-            println!("\n  Unproven details ({}):", report.unproven_examples.len());
-            for example in &report.unproven_examples {
-                println!("    {example}");
-            }
-        }
-        let confirmed: Vec<&AnalysisIssue> = report.issues.iter().filter(|i| is_confirmed_issue(i)).collect();
-        if !confirmed.is_empty() {
-            println!("\n  Confirmed issues ({}):", confirmed.len());
-            for issue in confirmed {
-                let level = if issue.blocking { "error" } else { "warning" };
-                println!("    {level}[{}]: {} ({}:{})", issue.category, issue.message, issue.id, issue.line);
-            }
-        }
-    } else if suppressed > 0 {
-        println!("  {suppressed} unconfirmed heuristic checks omitted (pass `--verbose` or `--json` to inspect)");
-    }
-    let tcb_count = report
-        .issues
-        .iter()
-        .filter(|i| i.unsupported || i.category == "lean_proof_hole")
-        .count();
-    if tcb_count > 0 || verbose {
-        println!("  TCB boundary: {tcb_count} item(s) (unsafe/FFI/raw-pointer/proof-hole)");
-    }
-    if !report.compiler_config.rustc_version.is_empty() {
-        let lean_ver = report.compiler_config.lean_version.as_deref().unwrap_or("not invoked");
-        println!(
-            "  Toolchain: {} | {} | target={} | profile={}",
-            report.compiler_config.rustc_version,
-            lean_ver,
-            report.compiler_config.target_triple,
-            report.compiler_config.profile
-        );
-    }
-    if !report.proven_claims.is_empty() || !report.assumptions.is_empty() || !report.unchecked_boundaries.is_empty() {
-        println!(
-            "  Claims & boundaries: {} proven | {} assumption(s) | {} unchecked boundary/boundaries",
-            report.proven_claims.len(),
-            report.assumptions.len(),
-            report.unchecked_boundaries.len()
-        );
-        if verbose {
-            for a in report.assumptions.iter().take(10) {
-                println!("    assumption: {a}");
-            }
-            for b in report.unchecked_boundaries.iter().take(10) {
-                println!("    unchecked:  {b}");
-            }
-        }
-    }
-    println!("  {failed} failed");
+    print!("{}", format_summary(report, suppressed, verbose));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_issue;
-    use crate::core::AnalysisIssue;
+    use super::{format_failed_summary, format_issue, format_summary};
+    use crate::core::{AnalysisIssue, CompilerConfig, ThreatModelSummary, VerificationReport};
+    use std::collections::BTreeMap;
 
     #[test]
     fn formats_issue_with_single_line_number_and_semantics() {
@@ -167,5 +221,61 @@ mod tests {
         assert!(!formatted.contains("42:42"));
         assert!(formatted.contains("= note: Requires proof of `d != 0`"));
         assert!(formatted.contains("= help: Guard with `if d != 0`"));
+    }
+
+    #[test]
+    fn formats_grouped_summary_pass_failed_unproven() {
+        let mut abstractly_proven_by_category = BTreeMap::new();
+        abstractly_proven_by_category.insert("bounds_safe".to_owned(), 3);
+        let report = VerificationReport {
+            obligations: 10,
+            checked: 1,
+            cached: 1,
+            abstractly_proven: 3,
+            abstractly_proven_by_category,
+            unproven: 2,
+            unproven_by_category: BTreeMap::from([("overflow".to_owned(), 2)]),
+            unproven_examples: vec!["src/lib.rs:10 overflow".to_owned()],
+            failures: vec!["proof failed".to_owned()],
+            issues: vec![AnalysisIssue {
+                id: "src/lib.rs:20".to_owned(),
+                message: "unsafe block".to_owned(),
+                line: 20,
+                function: Some("f".to_owned()),
+                source: "unsafe {}".to_owned(),
+                unsupported: true,
+                blocking: true,
+                category: "unsupported_semantics".to_owned(),
+                semantics: None,
+                remediation: None,
+            }],
+            compiler_config: CompilerConfig::default(),
+            proven_claims: vec!["claim1".to_owned()],
+            assumptions: vec!["assume1".to_owned()],
+            unchecked_boundaries: vec!["ffi1".to_owned()],
+            threat_model: ThreatModelSummary::default(),
+        };
+
+        let summary = format_summary(&report, 4, false);
+        assert!(summary.contains("✓ Pass: 5 verified"));
+        assert!(summary.contains("3 by abstract interpretation"));
+        assert!(summary.contains("bounds_safe: 3"));
+        assert!(summary.contains("1 proven claim(s)"));
+        assert!(summary.contains("✗ Failed: 2 failed"));
+        assert!(summary.contains("? Unproven: 3 unproven"));
+        assert!(summary.contains("4 unconfirmed heuristic checks omitted"));
+        assert!(summary.contains("TCB boundary: 1 item(s)"));
+        assert!(summary.contains("1 assumption(s) | 1 unchecked boundary/boundaries"));
+
+        let verbose_summary = format_summary(&report, 4, true);
+        assert!(verbose_summary.contains("Confirmed issues (1):"));
+        assert!(verbose_summary.contains("overflow: 2"));
+        assert!(verbose_summary.contains("assumption: assume1"));
+        assert!(verbose_summary.contains("unchecked:  ffi1"));
+
+        let failed_only = format_failed_summary(&report);
+        assert!(failed_only.contains("✗ Failed: 2 failed"));
+        assert!(!failed_only.contains("✓ Pass"));
+        assert!(!failed_only.contains("? Unproven"));
     }
 }
