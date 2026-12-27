@@ -247,7 +247,7 @@ pub fn mir_files(metadata: &Metadata) -> Vec<PathBuf> {
         .collect()
 }
 
-fn forward_rustc_feature_args(cargo_args: &[String]) -> Vec<String> {
+pub(crate) fn forward_rustc_feature_args(cargo_args: &[String]) -> Vec<String> {
     let mut forwarded = Vec::new();
     let mut take_next = false;
     for arg in cargo_args {

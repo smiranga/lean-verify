@@ -4,5 +4,7 @@ pub mod core;
 pub mod diagnostics;
 pub mod lean;
 pub mod mir;
+pub mod perf;
 pub mod rustc;
+pub mod temp_tests;
 pub mod vcg;

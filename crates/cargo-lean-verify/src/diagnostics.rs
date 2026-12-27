@@ -1,4 +1,4 @@
-use crate::core::{AnalysisIssue, CompilerDiagnostic, VerificationReport};
+use crate::core::{AnalysisIssue, CompilerDiagnostic, Suggestion, TempTestResult, TempTestStatus, VerificationReport};
 
 pub fn print_compiler_diagnostics(diagnostics: &[CompilerDiagnostic]) {
     println!("\nCompiler diagnostics\n");
@@ -49,9 +49,10 @@ pub fn print_report(report: &VerificationReport) {
 
 fn is_confirmed_issue(issue: &AnalysisIssue) -> bool {
     issue.blocking
+        || issue.is_unchecked_boundary()
         || matches!(
             issue.category.as_str(),
-            "lean_proof_hole" | "unsupported_semantics" | "refcell_borrow_conflict" | "deadlock_risk" | "lock_contention"
+            "refcell_borrow_conflict" | "deadlock_risk" | "lock_contention"
         )
 }
 
@@ -65,7 +66,7 @@ pub fn format_summary(report: &VerificationReport, suppressed: usize, verbose: b
     let tcb_count = report
         .issues
         .iter()
-        .filter(|i| i.unsupported || i.category == "lean_proof_hole")
+        .filter(|i| i.is_unchecked_boundary())
         .count();
 
     let _ = writeln!(out, "Verification summary:\n");
@@ -194,6 +195,82 @@ pub fn print_report_with_options(report: &VerificationReport, verbose: bool) {
         eprintln!("error: {failure}");
     }
     print!("{}", format_summary(report, suppressed, verbose));
+    print!("{}", format_suggestions(&report.suggestions, report.compiler_config.lean_version.is_some(), verbose));
+}
+
+/// Lists suggestions Lean confirmed, and the unconfirmed ones when `verbose`.
+pub fn format_suggestions(suggestions: &[Suggestion], lean_available: bool, verbose: bool) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    if suggestions.is_empty() {
+        return out;
+    }
+    let confirmed = suggestions.iter().filter(|s| s.confirmed).count();
+    let unconfirmed = suggestions.len() - confirmed;
+    let _ = writeln!(out, "\nPerformance suggestions: {confirmed} confirmed by Lean | {unconfirmed} unconfirmed\n");
+    for s in suggestions.iter().filter(|s| s.confirmed || verbose) {
+        let place = s.function.as_deref().map(|f| format!(" ({f})")).unwrap_or_default();
+        if s.confirmed {
+            let _ = writeln!(out, "  \u{2713} `{}` {}; {}\n      at {}{place} [{}]", s.source, s.message, s.remediation, s.id, s.category);
+        } else {
+            let _ = writeln!(out, "  ? {}; {}\n      at {}{place} [{}]", s.message, s.remediation, s.id, s.category);
+        }
+    }
+    if !lean_available {
+        out.push_str("  Lean was not found, so no suggestion could be confirmed.\n");
+    }
+    if unconfirmed > 0 && !verbose {
+        out.push_str("  Unconfirmed suggestions are pattern matches; pass `--verbose` to list them.\n");
+    }
+    out
+}
+
+/// Formats `--temp-tests` results; with `failed_only`, just the crashes.
+pub fn format_temp_tests(results: &[TempTestResult], failed_only: bool) -> String {
+    use std::fmt::Write;
+
+    let count = |status| results.iter().filter(|r| r.status == status).count();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\nTemporary tests: {} crashed | {} panicked | {} inconclusive | {} passed | {} skipped\n",
+        count(TempTestStatus::Crashed),
+        count(TempTestStatus::Panicked),
+        count(TempTestStatus::Inconclusive),
+        count(TempTestStatus::Passed),
+        count(TempTestStatus::Skipped)
+    );
+    for result in results.iter().filter(|r| !failed_only || r.status == TempTestStatus::Crashed) {
+        let (mark, word) = match result.status {
+            TempTestStatus::Crashed => ("\u{2717}", "crashed"),
+            TempTestStatus::Panicked => ("!", "panicked"),
+            TempTestStatus::Inconclusive => ("?", "inconclusive"),
+            TempTestStatus::Passed => ("\u{2713}", "passed"),
+            TempTestStatus::Skipped => ("-", "skipped"),
+        };
+        let _ = write!(out, "  {mark} {word}");
+        if let Some(function) = &result.function {
+            let _ = write!(out, " {function}");
+        }
+        if result.status == TempTestStatus::Passed {
+            let _ = write!(out, " ({} inputs)", result.cases);
+        }
+        if !result.detail.is_empty() {
+            let _ = write!(out, ": {}", result.detail);
+        }
+        out.push('\n');
+        if let Some(input) = &result.input {
+            let _ = writeln!(out, "      input: {input}");
+        }
+        for boundary in &result.boundaries {
+            let _ = writeln!(out, "      at {boundary}");
+        }
+    }
+    if !failed_only && count(TempTestStatus::Passed) > 0 {
+        out.push_str("\n  A passing temporary test is evidence, not proof; its boundary stays unchecked.\n");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -254,6 +331,8 @@ mod tests {
             assumptions: vec!["assume1".to_owned()],
             unchecked_boundaries: vec!["ffi1".to_owned()],
             threat_model: ThreatModelSummary::default(),
+            temp_tests: Vec::new(),
+            suggestions: Vec::new(),
         };
 
         let summary = format_summary(&report, 4, false);

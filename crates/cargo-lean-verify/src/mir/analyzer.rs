@@ -3,7 +3,7 @@
 use crate::core::{AnalysisIssue, ObligationKind, VerificationObligation};
 use std::fs;
 use std::path::Path;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::abstract_interpreter::{self, AbstractInterpreter, BorrowKind};
 use super::ir;
@@ -40,33 +40,143 @@ struct FnSummary {
     requires: Vec<String>,
 }
 
-fn logical_statements(source: &str) -> Vec<(usize, String)> {
+/// One source line with comments and literal contents separated from code.
+#[derive(Default)]
+struct ScannedLine {
+    /// Code with string and character contents blanked out.
+    code: String,
+    /// Text of a `//` comment on this line, including the slashes.
+    comment: String,
+    /// The line starts inside a multi-line string or block comment.
+    continues_literal: bool,
+}
+
+/// Splits source into lines while tracking strings, raw strings, and block
+/// comments across line ends, so their contents are never mistaken for code.
+fn scan_lines(source: &str) -> Vec<ScannedLine> {
+    enum State {
+        Code,
+        Text,
+        RawText(usize),
+        Comment(usize),
+    }
+    let mut state = State::Code;
+    let mut lines = Vec::new();
+    for text in source.lines() {
+        let mut line = ScannedLine { continues_literal: !matches!(state, State::Code), ..ScannedLine::default() };
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match state {
+                State::Text => match c {
+                    '\\' => i += 1,
+                    '"' => {
+                        line.code.push('"');
+                        state = State::Code;
+                    }
+                    _ => {}
+                },
+                State::RawText(hashes) => {
+                    if c == '"' && chars[i + 1..].iter().take_while(|c| **c == '#').count() >= hashes {
+                        line.code.push('"');
+                        i += hashes;
+                        state = State::Code;
+                    }
+                }
+                State::Comment(depth) => {
+                    if c == '*' && next == Some('/') {
+                        i += 1;
+                        state = if depth == 1 { State::Code } else { State::Comment(depth - 1) };
+                    } else if c == '/' && next == Some('*') {
+                        i += 1;
+                        state = State::Comment(depth + 1);
+                    }
+                }
+                State::Code => {
+                    if c == '/' && next == Some('/') {
+                        line.comment = chars[i..].iter().collect();
+                        break;
+                    }
+                    if c == '/' && next == Some('*') {
+                        i += 1;
+                        state = State::Comment(1);
+                    } else if c == '"' {
+                        line.code.push('"');
+                        state = State::Text;
+                    } else if let Some(hashes) = raw_string_hashes(&chars, i) {
+                        line.code.push_str("r\"");
+                        i += hashes + 1;
+                        state = State::RawText(hashes);
+                    } else if c == '\'' && let Some(end) = char_literal_end(&chars, i) {
+                        line.code.push_str("' '");
+                        i = end;
+                    } else {
+                        line.code.push(c);
+                    }
+                }
+            }
+            i += 1;
+        }
+        line.code = line.code.trim().to_owned();
+        lines.push(line);
+    }
+    lines
+}
+
+/// Number of `#` if a raw string such as `r#"` starts at `start`.
+fn raw_string_hashes(chars: &[char], start: usize) -> Option<usize> {
+    let part_of_name = |i: usize| chars[i].is_alphanumeric() || chars[i] == '_';
+    if chars[start] != 'r' {
+        return None;
+    }
+    let prefixed = start > 0 && matches!(chars[start - 1], 'b' | 'c') && (start == 1 || !part_of_name(start - 2));
+    if start > 0 && part_of_name(start - 1) && !prefixed {
+        return None;
+    }
+    let hashes = chars[start + 1..].iter().take_while(|c| **c == '#').count();
+    (chars.get(start + 1 + hashes) == Some(&'"')).then_some(hashes)
+}
+
+#[derive(Default)]
+struct Statement {
+    line: usize,
+    raw: String,
+    code: String,
+    comments: String,
+}
+
+fn logical_statements(source: &str) -> Vec<Statement> {
     let mut out = Vec::new();
-    let mut buf = String::new();
-    let mut start_line = 0usize;
+    let mut current = Statement::default();
     let mut paren_depth: i32 = 0;
     let mut bracket_depth: i32 = 0;
 
-    for (idx, line) in source.lines().enumerate() {
-        let trimmed = line.trim();
+    for (idx, (text, line)) in source.lines().zip(scan_lines(source)).enumerate() {
+        // The inside of a multi-line literal is neither code nor an annotation.
+        let trimmed = if line.continues_literal { line.code.as_str() } else { text.trim() };
         if trimmed.is_empty() {
             continue;
         }
-        if buf.is_empty() && (trimmed.starts_with("//") || trimmed.starts_with("#[") || trimmed.starts_with("#![")) {
-            out.push((idx + 1, trimmed.to_owned()));
+        let standalone = trimmed.starts_with("//") || trimmed.starts_with("#[") || trimmed.starts_with("#![");
+        if current.raw.is_empty() && standalone {
+            out.push(Statement { line: idx + 1, raw: trimmed.to_owned(), code: line.code, comments: line.comment });
             continue;
         }
-        if trimmed.starts_with("//") {
+        if line.code.is_empty() {
             continue;
         }
-        if buf.is_empty() {
-            start_line = idx + 1;
+        if current.raw.is_empty() {
+            current.line = idx + 1;
         } else {
-            buf.push(' ');
+            current.raw.push(' ');
+            current.code.push(' ');
         }
-        buf.push_str(trimmed);
-        let code = strip_comments_and_strings(trimmed);
-        for c in code.chars() {
+        current.raw.push_str(trimmed);
+        current.code.push_str(&line.code);
+        current.comments.push_str(&line.comment);
+        for c in line.code.chars() {
             match c {
                 '(' => paren_depth += 1,
                 ')' => paren_depth -= 1,
@@ -76,14 +186,14 @@ fn logical_statements(source: &str) -> Vec<(usize, String)> {
             }
         }
         let balanced = paren_depth <= 0 && bracket_depth <= 0;
-        if balanced && (code.ends_with(';') || code.ends_with('{') || code.ends_with('}')) {
-            out.push((start_line, std::mem::take(&mut buf)));
+        if balanced && line.code.ends_with([';', '{', '}']) {
+            out.push(std::mem::take(&mut current));
             paren_depth = 0;
             bracket_depth = 0;
         }
     }
-    if !buf.is_empty() {
-        out.push((start_line, buf));
+    if !current.raw.is_empty() {
+        out.push(current);
     }
     out
 }
@@ -106,24 +216,29 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
     let mir_program = ir::MirProgram::from_source(source);
     let lean_preamble = mir_program.to_lean();
     let mut current_function: Option<String> = None;
+    let mut current_async_function = false;
     let mut fn_summaries: BTreeMap<String, FnSummary> = BTreeMap::new();
     let mut cfg_test_pending = false;
     let mut skip_depth: usize = 0;
     let mut allow_unsafe_pending = false;
     let mut allow_unsafe_depth: usize = 0;
     let mut pending_requires: Vec<String> = Vec::new();
+    let mut pending_performance_suppressions: Vec<String> = Vec::new();
+    // Most specific first; one line is reported once. Raw pointer types and
+    // `extern fn`s with a Rust body are safe by themselves: using them
+    // dangerously takes an `unsafe`, which is reported.
     let unsupported = [
-        ("unsafe", "unsafe operations are outside the supported proof model"),
+        ("extern block", "FFI calls have no imported contract"),
         ("asm!", "inline assembly has no supported semantics"),
         ("transmute", "transmute changes types without a supported semantic model"),
-        ("extern \"C\"", "FFI calls have no imported contract"),
-        ("std::ptr::", "raw-pointer operations are not supported"),
-        ("*mut ", "raw mutable pointers are not supported"),
-        ("*const ", "raw const pointers are not supported"),
+        ("unsafe", "unsafe operations are outside the supported proof model"),
     ];
-    for (line_no, stmt) in logical_statements(source) {
-        let trimmed = stmt.as_str();
-        let code = strip_comments_and_strings(trimmed);
+    for Statement { line: line_no, raw, code, comments } in logical_statements(source) {
+        let trimmed = raw.as_str();
+        if let Some(suppressions) = parse_performance_suppression(trimmed) {
+            pending_performance_suppressions = suppressions;
+            continue;
+        }
         // The detector's own pattern table contains these words as strings.
         if trimmed.starts_with("(\"")
             || trimmed.contains("uniffi::include_scaffolding!")
@@ -135,7 +250,8 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
             cfg_test_pending = true;
             continue;
         }
-        if trimmed.contains("@allow-unsafe") || trimmed.contains("allow(unsafe_code)") {
+        let allows_unsafe = comments.contains("@allow-unsafe") || (code.starts_with('#') && code.contains("allow(unsafe_code)"));
+        if allows_unsafe {
             allow_unsafe_pending = true;
             result.assumptions.push(format!("{}:{}: @allow-unsafe boundary", path.display(), line_no));
         }
@@ -162,6 +278,7 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
         let is_fn_sig = extract_fn_name(&code).is_some();
         if let Some(name) = extract_fn_name(&code) {
             current_function = Some(name.to_owned());
+            current_async_function = code.contains("async fn ");
             abstract_state.reset();
             let mut param_names = Vec::new();
             if let Some(parameters) = code.split_once('(').and_then(|(_, rest)| rest.split_once(')')).map(|(params, _)| params) {
@@ -185,7 +302,10 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
                 abstract_state.add_assumption(req);
             }
         }
-        let enters_loop = code.starts_with("for ") || code.starts_with("while ") || code.contains("loop {");
+        let enters_loop = code.starts_with("for ") || code.starts_with("while ") || opens_loop(&code);
+        let nested_loop = enters_loop && abstract_state.in_loop() && !small_loop_bound(&code);
+        let in_loop_context = enters_loop || abstract_state.in_loop();
+        let loop_binding = if enters_loop { extract_loop_binding(&code) } else { None };
         let if_guard = code.strip_prefix("if ")
             .filter(|rest| !rest.starts_with("let "))
             .and_then(|rest| rest.split_once('{').map(|(cond, _)| cond.trim().to_owned()));
@@ -197,6 +317,9 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
                 abstract_state.push_scope_ex(i == 0 && enters_loop, if i == 0 { if_guard.clone() } else { None });
             }
         }
+        if let Some(binding) = loop_binding {
+            abstract_state.bind_loop_variable(binding);
+        }
         if code.contains("return ") || code.contains("return;") || code.starts_with("break") || code.starts_with("continue") || code.contains("panic!(") {
             abstract_state.mark_early_exit();
         }
@@ -205,30 +328,28 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
         }
         if !code.is_empty() {
             let unsafe_allowed = allow_unsafe_pending || allow_unsafe_depth > 0;
-            if !unsafe_allowed {
-                for (needle, message) in unsupported {
-                    let matched = match needle {
-                        "unsafe" | "transmute" => contains_keyword(&code, needle),
-                        "extern \"C\"" => trimmed.contains(needle),
-                        _ => code.contains(needle),
-                    };
-                    if matched {
-                        result.issues.push(AnalysisIssue {
-                            id: format!("{}:{}", path.display(), line_no),
-                            message: message.to_owned(),
-                            line: line_no,
-                            function: current_function.clone(),
-                            source: trimmed.to_owned(),
-                            unsupported: true,
-                            blocking: opts.deny_unsafe,
-                            category: "unsupported_semantics".to_owned(),
-                            semantics: Some(format!("Operation `{needle}` has no formal model in the safe verification subset")),
-                            remediation: Some("Isolate behind a safe wrapper or annotate with `// @allow-unsafe` if intentional".to_owned()),
-                        });
-                    }
+            if !unsafe_allowed && !code.starts_with("use ") {
+                let found = unsupported.into_iter().find(|(needle, _)| match *needle {
+                    "extern block" => opens_extern_block(&code),
+                    "asm!" => code.contains(needle),
+                    _ => contains_keyword(&code, needle),
+                });
+                if let Some((needle, message)) = found {
+                    result.issues.push(AnalysisIssue {
+                        id: format!("{}:{}", path.display(), line_no),
+                        message: message.to_owned(),
+                        line: line_no,
+                        function: current_function.clone(),
+                        source: trimmed.to_owned(),
+                        unsupported: true,
+                        blocking: opts.deny_unsafe,
+                        category: "unsupported_semantics".to_owned(),
+                        semantics: Some(format!("Operation `{needle}` has no formal model in the safe verification subset")),
+                        remediation: Some("Isolate behind a safe wrapper or annotate with `// @allow-unsafe` if intentional".to_owned()),
+                    });
                 }
             }
-            if allow_unsafe_pending && opens == 0 && !trimmed.contains("@allow-unsafe") && !trimmed.contains("allow(unsafe_code)") {
+            if allow_unsafe_pending && opens == 0 && !allows_unsafe {
                 allow_unsafe_pending = false;
             }
             if !is_fn_sig {
@@ -240,7 +361,8 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
                 apply_callee_summaries(&code, &fn_summaries, &mut abstract_state);
                 check_callee_requires(&code, trimmed, path, line_no, current_function.as_deref(), &fn_summaries, &mut abstract_state, &mut result.obligations, &mut result.issues, &mut result.abstractly_proven, &mut result.abstractly_proven_by_category);
                 let prev_issues = result.issues.len();
-                automatic_checks(&code, trimmed, path, line_no, current_function.as_deref(), &mut abstract_state, &mut result.obligations, &mut result.issues, &mut result.abstractly_proven, &mut result.abstractly_proven_by_category);
+                automatic_checks(&code, trimmed, path, line_no, current_function.as_deref(), current_async_function, nested_loop, in_loop_context, &pending_performance_suppressions, &mut abstract_state, &mut result.obligations, &mut result.issues, &mut result.abstractly_proven, &mut result.abstractly_proven_by_category);
+                pending_performance_suppressions.clear();
                 if let Some((cname, _, _)) = closure_info {
                     infer_implicit_requires(cname, &result.issues[prev_issues..], &mut fn_summaries);
                 } else if let Some(ref fn_name) = current_function {
@@ -282,6 +404,7 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
             lean_preamble: Some(lean_preamble.clone()),
         });
     }
+    merge_boundaries(&mut result.issues);
     for _ in mir_program.equivalent_pairs() {
         result.abstractly_proven += 1;
         *result
@@ -315,6 +438,31 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
     result
 }
 
+/// A line with a specific undefined-behaviour finding does not also need the
+/// general "uses unsafe" report. The specific one takes over its severity.
+fn merge_boundaries(issues: &mut Vec<AnalysisIssue>) {
+    let general: BTreeMap<String, bool> =
+        issues.iter().filter(|i| i.unsupported).map(|i| (i.id.clone(), i.blocking)).collect();
+    let mut covered = BTreeSet::new();
+    for issue in issues.iter_mut().filter(|i| !i.unsupported && i.is_unchecked_boundary()) {
+        if let Some(blocking) = general.get(&issue.id) {
+            issue.blocking |= blocking;
+            covered.insert(issue.id.clone());
+        }
+    }
+    issues.retain(|i| !(i.unsupported && covered.contains(&i.id)));
+}
+
+/// `loop {`, but not a name ending in "loop" as in `if in_loop {`.
+fn opens_loop(code: &str) -> bool {
+    code.match_indices("loop {").any(|(at, _)| !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+/// `extern "C" {`, as opposed to `extern "C" fn`. String contents are already blanked.
+fn opens_extern_block(code: &str) -> bool {
+    code.contains("extern \"\" {") || contains_keyword(code, "extern {")
+}
+
 fn contains_keyword(haystack: &str, keyword: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(keyword) {
@@ -330,6 +478,39 @@ fn contains_keyword(haystack: &str, keyword: &str) -> bool {
         start = abs + keyword.len();
     }
     false
+}
+
+fn parse_performance_suppression(line: &str) -> Option<Vec<String>> {
+    let rest = line.strip_prefix("// @allow-performance")?.trim();
+    if rest.is_empty() {
+        return Some(vec!["all".to_owned()]);
+    }
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+    Some(rest.split(',').map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()).collect())
+}
+
+fn extract_loop_binding(code: &str) -> Option<&str> {
+    let rest = code.strip_prefix("for ")?.trim_start();
+    let mut pieces = rest.split_whitespace();
+    let mut binding = pieces.next()?.trim_matches(|c| c == '(' || c == '&');
+    if binding == "mut" {
+        binding = pieces.next()?.trim_matches(|c| c == '(' || c == '&');
+    }
+    if binding.is_empty() || binding == "_" || !binding.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        None
+    } else {
+        Some(binding)
+    }
+}
+
+fn small_loop_bound(code: &str) -> bool {
+    let Some((_, range)) = code.split_once(" in 0..") else { return false };
+    let bound = range
+        .trim_start_matches('=' )
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("");
+    bound.parse::<usize>().is_ok_and(|value| value <= 16)
 }
 
 fn apply_callee_summaries(code: &str, summaries: &BTreeMap<String, FnSummary>, state: &mut AbstractInterpreter) {
@@ -435,7 +616,7 @@ fn check_callee_requires(
     proven: &mut usize,
     proven_by_category: &mut BTreeMap<String, usize>,
 ) {
-    let mut ctx = CheckCtx { path, line_no, function, raw_line, state, obligations, issues, proven, proven_by_category };
+    let mut ctx = CheckCtx { path, line_no, function, raw_line, state, obligations, issues, proven, proven_by_category, performance_suppressions: &[] };
     for (callee, summary) in summaries {
         if summary.requires.is_empty() || !contains_keyword(code, callee) {
             continue;
@@ -494,48 +675,24 @@ fn extract_fn_name(code: &str) -> Option<&str> {
     }
 }
 
-fn strip_comments_and_strings(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escape = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_string {
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_string = false;
-                out.push('"');
-            }
-            i += 1;
-            continue;
-        }
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            break;
-        }
-        if c == '"' {
-            in_string = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        out.push(c);
-        i += 1;
+/// Index of the closing quote if a character literal starts at `start`, or
+/// `None` for a lifetime or loop label such as `'a`.
+fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    match chars.get(start + 1)? {
+        // The character after the backslash may itself be a quote: `'\\''`.
+        '\\' => (start + 3..chars.len()).find(|&i| chars[i] == '\''),
+        '\'' => None,
+        _ => (chars.get(start + 2) == Some(&'\'')).then_some(start + 2),
     }
-    out
 }
 
 /// Automatic checks apply to ordinary Rust without requiring annotations. They
 /// are deliberately conservative: they identify paths that need a proof and
 /// leave the exact semantic obligation to the MIR/Lean backend.
 #[allow(clippy::too_many_arguments)]
-fn automatic_checks(code: &str, raw_line: &str, path: &Path, line_no: usize, function: Option<&str>, state: &mut AbstractInterpreter, obligations: &mut Vec<VerificationObligation>, issues: &mut Vec<AnalysisIssue>, proven: &mut usize, proven_by_category: &mut BTreeMap<String, usize>) {
+fn automatic_checks(code: &str, raw_line: &str, path: &Path, line_no: usize, function: Option<&str>, in_async_function: bool, nested_loop: bool, in_loop_context: bool, performance_suppressions: &[String], state: &mut AbstractInterpreter, obligations: &mut Vec<VerificationObligation>, issues: &mut Vec<AnalysisIssue>, proven: &mut usize, proven_by_category: &mut BTreeMap<String, usize>) {
     if code.starts_with("#[") || code.starts_with("#![") || code.starts_with("use ") { return; }
-    let mut ctx = CheckCtx { path, line_no, function, raw_line, state, obligations, issues, proven, proven_by_category };
+    let mut ctx = CheckCtx { path, line_no, function, raw_line, state, obligations, issues, proven, proven_by_category, performance_suppressions };
     if code.contains(".unwrap()") || code.contains(".expect(") {
         let receiver = code.split(".unwrap()").next().or_else(|| code.split(".expect(").next()).and_then(|value| value.split_whitespace().last()).unwrap_or("");
         if ctx.state.proves_unwrap(receiver) {
@@ -561,8 +718,180 @@ fn automatic_checks(code: &str, raw_line: &str, path: &Path, line_no: usize, fun
     check_concurrency_and_borrows(code, &mut ctx);
     check_explicit_panics_and_resources(code, &mut ctx);
     check_security_guards(code, &mut ctx);
-    if code.contains("loop {") {
+    check_performance_patterns(code, in_async_function, nested_loop, in_loop_context, &mut ctx);
+    if opens_loop(code) {
         ctx.record_unproven("loop_terminates", "loop requires an invariant and termination proof", "False");
+    }
+}
+
+fn check_performance_patterns(code: &str, in_async_function: bool, nested_loop: bool, in_loop_context: bool, ctx: &mut CheckCtx<'_>) {
+    let in_loop = ctx.state.in_loop() || in_loop_context;
+    let depends_on_loop = ctx.state.loop_variables().iter().any(|variable| contains_keyword(code, variable));
+
+    // Allocations and ownership conversions in a loop are frequent sources of
+    // avoidable CPU and allocator pressure. Keep this advisory because some
+    // allocations are intentional and may be cheaper than reuse.
+    if in_loop
+        && [
+            "Vec::new(",
+            "Vec::with_capacity(",
+            "String::new(",
+            "String::with_capacity(",
+            ".clone()",
+            ".to_owned()",
+            ".to_string()",
+            ".to_vec()",
+            ".collect::<Vec<",
+            "format!(",
+        ]
+        .iter()
+        .any(|needle| code.contains(needle))
+    {
+        ctx.record_performance(
+            "allocation_in_loop",
+            "allocation or cloning inside a loop may create avoidable allocation and copy overhead",
+            "hoist allocation, reuse a buffer, reserve capacity, or borrow data where possible",
+        );
+    }
+
+    if nested_loop {
+        ctx.record_performance(
+            "nested_loop_complexity",
+            "nested loop may produce O(n²) work for growing input",
+            "consider a HashMap/HashSet, sorting once, or an algorithm with lower complexity",
+        );
+    }
+
+    if in_loop
+        && (code.contains(".iter().find(")
+            || code.contains(".iter().position(")
+            || code.contains(".iter().any(")
+            || code.contains(".iter().contains(")
+            || code.contains(".contains(&"))
+    {
+        ctx.record_performance(
+            "repeated_linear_search",
+            "linear search inside a loop may produce repeated O(n) scans",
+            "index the data with a HashMap/HashSet or move the search outside the loop",
+        );
+    }
+
+    if in_loop
+        && !depends_on_loop
+        && (code.contains("Regex::new(")
+            || code.contains("regex::Regex::new(")
+            || code.contains("serde_json::from_str(")
+            || code.contains("serde_json::from_slice(")
+            || code.contains(".parse::<"))
+    {
+        ctx.record_performance(
+            "repeated_parsing_in_loop",
+            "parsing or compiling a parser/regex inside a loop repeats avoidable setup work",
+            "parse once before the loop, reuse the compiled parser, or move invariant work outside",
+        );
+    }
+
+    if in_loop
+        && (code.contains(".sort(")
+            || code.contains(".sort_by(")
+            || code.contains(".sort_unstable(")
+            || code.contains(".sort_unstable_by("))
+    {
+        ctx.record_performance(
+            "repeated_sort_in_loop",
+            "sorting inside a loop may repeat O(n log n) work for every iteration",
+            "sort once outside the loop, maintain ordered data, or use a selection algorithm",
+        );
+    }
+
+    if in_loop
+        && (code.contains("std::fs::read(")
+            || code.contains("std::fs::read_to_string(")
+            || code.contains("File::open(")
+            || code.contains("read_to_end(")
+            || code.contains("read_to_string("))
+    {
+        ctx.record_performance(
+            "repeated_file_io_in_loop",
+            "whole-file or unbuffered file input inside a loop may repeat expensive I/O",
+            "open once, use buffered/streaming I/O, or batch the reads outside the loop",
+        );
+    }
+
+    if in_loop && code.contains("Command::new(") {
+        ctx.record_performance(
+            "process_spawn_in_loop",
+            "creating a child process inside a loop can dominate runtime and exhaust resources",
+            "batch commands, reuse a long-lived process, or move process creation outside the loop",
+        );
+    }
+
+    if in_async_function && in_loop && code.contains(".await") {
+        ctx.record_performance(
+            "sequential_await_in_loop",
+            "awaiting once per loop iteration serializes asynchronous work",
+            "batch independent operations or use join_all/join! where ordering is not required",
+        );
+    }
+
+    if in_loop && (code.contains("tokio::spawn") || code.contains("spawn_blocking")) {
+        ctx.record_performance(
+            "task_spawn_in_loop",
+            "spawning an unbounded number of tasks inside a loop can increase scheduling and memory overhead",
+            "use bounded concurrency, a worker pool, or a semaphore to limit in-flight tasks",
+        );
+    }
+
+    if in_async_function && (code.contains("Runtime::new(") || code.contains("Builder::new_")) {
+        ctx.record_performance(
+            "runtime_creation_in_async",
+            "creating an async runtime inside async code adds setup overhead and may panic on nesting",
+            "reuse the existing runtime or move runtime construction to the application boundary",
+        );
+    }
+
+    if in_async_function
+        && (code.contains("std::fs::")
+            || code.contains("File::open(")
+            || code.contains("File::create(")
+            || code.contains("read_to_string(")
+            || code.contains("read_to_end(")
+            || code.contains("thread::sleep(")
+            || code.contains("Command::new("))
+        && !code.contains("tokio::fs::")
+    {
+        ctx.record_performance(
+            "blocking_io_in_async",
+            "blocking filesystem, process, or sleep operation inside async code can stall the executor",
+            "use an async API or move the blocking operation to spawn_blocking",
+        );
+    }
+
+    if ctx.state.has_held_locks()
+        && (code.contains(".await")
+            || code.contains("std::fs::")
+            || code.contains("File::")
+            || code.contains("Command::new(")
+            || code.contains("thread::sleep(")
+            || code.contains("reqwest::")
+            || code.contains("TcpStream::connect("))
+    {
+        ctx.record_performance(
+            "lock_held_across_expensive_op",
+            "lock is held while performing I/O, waiting, or another potentially expensive operation",
+            "copy the required data out, release the guard, then perform the expensive operation",
+        );
+    }
+
+    if code.contains(".iter().collect::<Vec<_>>().iter()")
+        || code.contains(".iter().collect::<Vec<_>>().into_iter()")
+        || code.contains(".to_vec().iter()")
+    {
+        ctx.record_performance(
+            "unnecessary_collection_conversion",
+            "collection is materialized only to iterate over it again",
+            "iterate over the original slice or iterator directly",
+        );
     }
 }
 
@@ -894,6 +1223,7 @@ struct CheckCtx<'a> {
     issues: &'a mut Vec<AnalysisIssue>,
     proven: &'a mut usize,
     proven_by_category: &'a mut BTreeMap<String, usize>,
+    performance_suppressions: &'a [String],
 }
 
 impl CheckCtx<'_> {
@@ -906,6 +1236,25 @@ impl CheckCtx<'_> {
         automatic_obligation(self.path, self.line_no, self.function, category, message, goal, self.state, self.obligations);
         let id = format!("{}:{}", self.path.display(), self.line_no);
         self.issues.push(issue(&id, self.function, self.raw_line, message, self.line_no, category, goal));
+    }
+
+    fn record_performance(&mut self, category: &str, message: &str, remediation: &str) {
+        if self.performance_suppressions.iter().any(|suppression| suppression == "all" || suppression == category) {
+            return;
+        }
+        let id = format!("{}:{}", self.path.display(), self.line_no);
+        if self.issues.iter().any(|existing| existing.id == id && existing.category == category) {
+            return;
+        }
+        self.issues.push(performance_issue(
+            &id,
+            self.function,
+            self.raw_line,
+            message,
+            self.line_no,
+            category,
+            remediation,
+        ));
     }
 }
 
@@ -1179,7 +1528,7 @@ fn check_concurrency_and_borrows(code: &str, ctx: &mut CheckCtx<'_>) {
             || code.contains("Command::new")
             || code.starts_with("for ")
             || code.starts_with("while ")
-            || code.contains("loop {"))
+            || opens_loop(code))
     {
         ctx.record_unproven(
             "lock_contention",
@@ -1298,12 +1647,95 @@ fn issue(id: &str, function: Option<&str>, source: &str, message: &str, line: us
     }
 }
 
+fn performance_issue(
+    id: &str,
+    function: Option<&str>,
+    source: &str,
+    message: &str,
+    line: usize,
+    category: &str,
+    remediation: &str,
+) -> AnalysisIssue {
+    AnalysisIssue {
+        id: id.to_owned(),
+        message: message.to_owned(),
+        line,
+        function: function.map(str::to_owned),
+        source: source.to_owned(),
+        unsupported: false,
+        blocking: false,
+        category: category.to_owned(),
+        semantics: Some("Performance heuristic; benchmark before changing behavior".to_owned()),
+        remediation: Some(remediation.to_owned()),
+    }
+}
+
 pub fn discover_contracts(path: &Path) -> Vec<VerificationObligation> { analyze(path).obligations }
 
 #[cfg(test)]
 mod tests {
-    use super::analyze_source;
+    use super::{analyze_source, analyze_source_with_options, scan_lines, AnalyzeOptions};
     use std::path::Path;
+
+    #[test]
+    fn strips_char_literals_but_keeps_lifetimes() {
+        for (input, expected) in [
+            ("s.split('(')", "s.split(' ')"),
+            ("['{', '\\'', '\\\\', '\\u{7b}', b'\"']", "[' ', ' ', ' ', ' ', b' ']"),
+            ("fn f<'a>(x: &'a str, y: &'a [u8])", "fn f<'a>(x: &'a str, y: &'a [u8])"),
+            ("'outer: loop { break 'outer; }", "'outer: loop { break 'outer; }"),
+        ] {
+            assert_eq!(scan_lines(input)[0].code, expected);
+        }
+    }
+
+    fn boundaries(src: &str) -> Vec<(usize, String)> {
+        analyze_source(Path::new("b.rs"), src).issues.into_iter().filter(|i| i.is_unchecked_boundary()).map(|i| (i.line, i.category)).collect()
+    }
+
+    #[test]
+    fn literals_and_comments_across_lines_are_not_code() {
+        for (open, close) in [("r#\"", "\"#"), ("\"", "\""), ("/*", "*/")] {
+            let src = format!("fn a() {{\n    let _s = 1; {open}\n// @allow-unsafe\nunsafe {{ x.get_unchecked(0) }} }} (\n{close};\n}}\nfn b() {{\n    unsafe {{ go() }}\n}}\n");
+            assert_eq!(boundaries(&src), [(8, "unsupported_semantics".to_owned())], "{open}");
+            assert!(analyze_source(Path::new("b.rs"), &src).assumptions.is_empty());
+        }
+        // A trailing comment must not hide the rest of a multi-line statement.
+        assert_eq!(boundaries("fn a() {\n    go(1, // first\n        unsafe { two() });\n}\n").len(), 1);
+    }
+
+    #[test]
+    fn reports_only_real_boundaries_once_per_line() {
+        for safe in ["pub struct P(*mut u8);", "pub fn f(p: *const u8) -> bool { p.is_null() }", "fn f(a: &u8) -> bool { std::ptr::eq(a, a) }", "pub type F = extern \"C\" fn(i32);", "pub extern \"C\" fn f(x: i32) -> i32 { x }", "use std::mem::transmute;"] {
+            assert_eq!(boundaries(safe), [], "{safe}");
+        }
+        let general = "unsupported_semantics".to_owned();
+        assert_eq!(boundaries("unsafe extern \"C\" { fn go(); }"), [(1, general.clone())]);
+        assert_eq!(boundaries("extern \"system\" {\n    fn go();\n}"), [(1, general.clone())]);
+        assert_eq!(boundaries("unsafe impl Send for P {}"), [(1, general)]);
+        let src = "fn f(v: &[u8]) -> u8 {\n    unsafe { *v.get_unchecked(0) }\n}";
+        assert_eq!(boundaries(src), [(2, "unchecked_ub_risk".to_owned())]);
+        let strict = analyze_source_with_options(Path::new("b.rs"), src, AnalyzeOptions { deny_unsafe: true, ..Default::default() });
+        assert!(strict.issues.iter().any(|i| i.category == "unchecked_ub_risk" && i.blocking), "--deny-unsafe still blocks");
+    }
+
+    #[test]
+    fn names_ending_in_loop_are_not_loops() {
+        let categories = |src: &str| analyze_source(Path::new("l.rs"), src).issues.into_iter().map(|i| i.category).collect::<Vec<_>>();
+        assert_eq!(categories("fn a(in_loop: bool) {\n    if in_loop {\n        let _v = Vec::new();\n    }\n}\n"), Vec::<String>::new());
+        assert!(categories("fn a() {\n    loop {\n        go();\n    }\n}\n").contains(&"loop_terminates".to_owned()));
+        assert!(categories("fn a() {\n    'x: loop {\n        go();\n    }\n}\n").contains(&"loop_terminates".to_owned()));
+    }
+
+    #[test]
+    fn char_literals_do_not_merge_later_functions() {
+        for literal in ["'('", "'['", "'{'", "'}'", "'\"'", "'\\''"] {
+            let src = format!("fn a(s: &str) -> usize {{\n    let n = s.split({literal}).count();\n    n\n}}\nfn b(v: &[u8], i: usize) -> u8 {{\n    unsafe {{ *v.get_unchecked(i) }}\n}}\n");
+            let analysis = analyze_source(Path::new("chars.rs"), &src);
+            let issue = analysis.issues.iter().find(|i| i.category == "unchecked_ub_risk").expect("boundary is reported");
+            assert_eq!((issue.function.as_deref(), issue.line), (Some("b"), 6), "after {literal}");
+        }
+    }
 
     #[test]
     fn resets_assumptions_between_functions_and_blocks() {
@@ -1647,6 +2079,75 @@ fn net_and_hw(bar: *mut u32, off: usize) {
         ] {
             assert!(cats.contains(&expected), "missing {expected} in {cats:?}");
         }
+    }
+
+    #[test]
+    fn detects_high_value_performance_patterns() {
+        let src = r#"
+async fn scan(items: &[String], needle: &str, lock: &Mutex<Vec<String>>) {
+    for item in items {
+        let copied = item.clone();
+        let _ = items.iter().find(|value| value.as_str() == needle);
+        let _ = copied.iter().collect::<Vec<_>>().iter();
+        let _ = regex::Regex::new(needle);
+        let _ = item.parse::<u64>();
+        let mut sorted = items.to_vec();
+        sorted.sort_unstable();
+        let _guard = lock.lock().unwrap();
+        let _ = std::fs::read_to_string("input.txt");
+        let _ = Command::new("helper");
+        let _ = async_work(item).await;
+        tokio::spawn(async move { async_work(item).await });
+        let mut value = 0;
+        for other in items {
+            value += other.len();
+        }
+        let _ = value;
+    }
+}
+"#;
+        let analysis = analyze_source(Path::new("performance.rs"), src);
+        let categories: Vec<&str> = analysis.issues.iter().map(|issue| issue.category.as_str()).collect();
+        for expected in [
+            "allocation_in_loop",
+            "repeated_linear_search",
+            "unnecessary_collection_conversion",
+            "blocking_io_in_async",
+            "lock_held_across_expensive_op",
+            "nested_loop_complexity",
+            "repeated_parsing_in_loop",
+            "repeated_sort_in_loop",
+            "repeated_file_io_in_loop",
+            "process_spawn_in_loop",
+            "sequential_await_in_loop",
+            "task_spawn_in_loop",
+        ] {
+            assert!(categories.contains(&expected), "missing {expected} in {categories:?}");
+        }
+        assert!(analysis
+            .issues
+            .iter()
+            .filter(|issue| categories.contains(&issue.category.as_str()))
+            .all(|issue| !issue.blocking));
+    }
+
+    #[test]
+    fn respects_performance_suppressions_and_small_loop_bounds() {
+        let src = r#"
+fn intentionally_small() {
+    for outer in 0..2 {
+        // @allow-performance: allocation_in_loop
+        let _buffer = Vec::new();
+        for inner in 0..2 {
+            // @allow-performance: allocation_in_loop
+            let _value = String::new();
+        }
+    }
+}
+"#;
+        let analysis = analyze_source(Path::new("performance_suppressed.rs"), src);
+        assert!(!analysis.issues.iter().any(|issue| issue.category == "allocation_in_loop"));
+        assert!(!analysis.issues.iter().any(|issue| issue.category == "nested_loop_complexity"));
     }
 }
 

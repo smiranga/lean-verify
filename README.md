@@ -43,6 +43,8 @@ Common flags:
 - `--jsonl <path>` — append the `VerificationReport` (claims, assumptions, boundaries, toolchain provenance) as a JSONL line to `<path>` (e.g. `cargo lean-verify --jsonl report.jsonl`)
 - `--verbose` — include unconfirmed heuristic checks alongside confirmed/blocking findings
 - `--include-tests` — include `tests/`, `examples/`, and `benches/` targets
+- `--temp-tests` — generate and run temporary tests for the reported unchecked boundaries (see below)
+- `--keep-temp-tests` — same, but leave the generated workspace on disk and print its path
 - `--emit-mir` — opt-in `cargo rustc -- --emit=mir` artifact emission
 - `--lean <path>` — custom path to the `lean` executable (auto-detects `~/.elan/bin/lean`, Linux `/usr/bin` / `/usr/local/bin`, and macOS Homebrew)
 - `--manifest-path <path>` — target a specific workspace `Cargo.toml`
@@ -67,7 +69,38 @@ Automatic checks cover:
 - **Concurrency & Borrows:** `RefCell` borrow conflicts, `Mutex`/`RwLock` self-deadlocks and cross-function lock-order inversions (respecting sequential temporaries, `drop(...)`, and detached async/closure scopes), and lock contention inside loops or across `.await`/I/O/sleep.
 - **Panics & Resources:** `.unwrap()` / `.expect()`, `panic!()` / `unreachable!()`, poisoned lock unwraps, unchecked I/O/process unwraps, dynamic `Vec::with_capacity` / `.reserve` OOM risks, and panics inside Rayon workers.
 - **Security Guards (zero-annotation):** `shell_injection_risk` (`sh -c` / `cmd /C`), `weak_zeroize_risk` (plain `.fill(0)` on secrets), `secret_forget_risk` (`mem::forget` on secrets), `path_traversal_risk` (unvalidated path I/O), `dropped_ptr_reuse` (use after `ManuallyDrop::drop` / `drop_in_place` / `Box::from_raw`), `nonce_wrap_risk` (unbounded `nonce`/`counter`/`seq`/`iv` increments), and `unchecked_priv_drop` (ignored `setuid`/`setgid`/`chroot`/`prctl`).
-- **Soundness Boundary:** `refcell_borrow_conflict`, `deadlock_risk`, and Lean `sorry`/`admit`/`axiom` holes fail the run as blocking errors; `unsafe`, `asm!`, `transmute`, `extern "C"`, and raw pointers (`*mut`, `*const`) emit warnings by default (or block with `--deny-unsafe`).
+- **Soundness Boundary:** `refcell_borrow_conflict`, `deadlock_risk`, and Lean `sorry`/`admit`/`axiom` holes fail the run as blocking errors; `unsafe`, `asm!`, `transmute`, and `extern` blocks emit warnings by default (or block with `--deny-unsafe`), once per line. Raw pointer types and `extern "C" fn`s with a Rust body are not reported, because using them dangerously requires an `unsafe` that is. `// @allow-unsafe` silences these general warnings, but not specific undefined-behaviour findings such as `get_unchecked`.
+
+## Performance Suggestions
+
+Performance advice is listed separately from verification findings and never fails a run, including with `-D`. Lean confirms a suggestion when an expression in a loop provably gives the same result on every iteration, so it can be computed once before the loop:
+
+```text
+Performance suggestions: 1 confirmed by Lean | 1 unconfirmed
+
+  ✓ `needle.to_string()` gives the same result on every iteration of the loop; compute it once before the loop
+      at src/lib.rs:4 (count) [allocation_in_loop]
+```
+
+The proof treats known standard-library operations as deterministic and relies on `lean-verify` spotting which variables the loop can change. It shows that the result stays the same, not how much time is saved, so benchmark hot code. Other suggestions are pattern matches; list them with `--verbose`. Silence one with `// @allow-performance` above the statement.
+
+## Temporary Tests for Unchecked Boundaries
+
+```bash
+cargo lean-verify --temp-tests
+```
+
+For each unchecked boundary, the enclosing function is called with up to 64 edge-case inputs (empty and short slices, `0`, `MAX`, `NAN`, ...). The tests run in a temporary copy of the workspace that is deleted afterwards, so your sources are never modified. Debug assertions are on, which enables the standard library's own undefined-behaviour checks.
+
+| Result | Meaning |
+| --- | --- |
+| crashed | The process aborted or segfaulted; the input is printed and the run fails. |
+| panicked | A safe panic for some inputs; reported, does not fail the run. |
+| inconclusive | Stopped after 10 seconds, ran out of memory, or `@requires` excluded every input. |
+| passed | No input failed. This is evidence, not proof: the boundary stays unchecked. |
+| skipped | No test could be made; the reason is printed. |
+
+`// @requires` conditions written as Rust expressions filter the inputs, and an `unsafe fn` is only tested if it has one. Skipped: generic and `async` functions, raw-pointer arguments, types with neither `Default` nor a plain `new(...)`, and functions that appear to reach files, processes, the network, or FFI. That last check goes by name within the workspace, so side effects hidden inside external crates are not detected.
 
 ## GitHub Actions CI
 
@@ -89,7 +122,6 @@ The `lean/` directory is organized into domain suites (zero `sorry`/`admit`/`axi
 
 ## Threat Model
 
-- **In-scope:** `unsafe` Rust UB traps (`assume_init`, `mem::zeroed`, `get_unchecked`, `unchecked_*`, dropped-pointer reuse, unaligned/OOB volatile MMIO), arithmetic/bounds/cast/concurrency bugs, security/protocol/TLS/port/wallet/WebRTC guards, and Lean proof holes (`sorry`, `admit`, `axiom`).
 - **Trusted Computing Base (TCB):** `rustc` + LLVM codegen, the Lean 4 kernel, OS/hardware, and external `extern "C"` FFI libraries.
-- **Explicit assumptions & unchecked boundaries:** `// @requires`, `// @allow-unsafe`, and `// SAFETY:` annotations are recorded as assumptions in output summaries and `--jsonl`; `unsafe`, `asm!`, `transmute`, `extern "C"`, and raw pointers (`*mut`, `*const`) are tracked as unchecked boundaries.
+- **Explicit assumptions & unchecked boundaries:** `// @requires`, `// @allow-unsafe`, and `// SAFETY:` annotations are recorded as assumptions in output summaries and `--jsonl`; `unsafe`, `asm!`, `transmute`, and `extern` blocks are tracked as unchecked boundaries.
 - **Out-of-scope:** hardware side channels (Spectre, cache timing, cold-boot DRAM), physical tampering, and compiler/LLVM backend miscompilations.

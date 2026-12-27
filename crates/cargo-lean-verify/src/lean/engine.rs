@@ -109,6 +109,19 @@ pub fn prove_batch_in_workspace(obligations: &[VerificationObligation], lean_com
     Ok(())
 }
 
+/// Runs Lean on a self-contained file and returns what it printed, whether or
+/// not every declaration was accepted.
+pub fn check_text(content: &str, lean_command: &str) -> Result<String> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("Check.lean");
+    std::fs::write(&file, content)?;
+    let output = lean_command_with_path(lean_command, None)
+        .arg(&file)
+        .output()
+        .with_context(|| format!("unable to execute Lean command `{lean_command}`"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn split_imports(preamble: &str) -> (Vec<String>, String) {
     let mut imports = Vec::new();
     let mut rest = Vec::new();

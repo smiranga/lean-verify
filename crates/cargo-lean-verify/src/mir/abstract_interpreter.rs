@@ -39,6 +39,7 @@ struct ScopeSnapshot {
     borrow_guards: HashMap<String, String>,
     sanitized_paths: HashSet<String>,
     dropped_ptrs: HashSet<String>,
+    loop_variables: Vec<String>,
     in_loop: bool,
     if_guard: Option<String>,
     early_exit: bool,
@@ -59,6 +60,7 @@ pub struct AbstractInterpreter {
     lock_edges: HashSet<(String, String)>,
     sanitized_paths: HashSet<String>,
     dropped_ptrs: HashSet<String>,
+    loop_variables: Vec<String>,
     in_loop: bool,
     if_guard: Option<String>,
     early_exit: bool,
@@ -79,6 +81,7 @@ impl AbstractInterpreter {
         self.borrow_guards.clear();
         self.sanitized_paths.clear();
         self.dropped_ptrs.clear();
+        self.loop_variables.clear();
         self.in_loop = false;
         self.if_guard = None;
         self.early_exit = false;
@@ -99,6 +102,7 @@ impl AbstractInterpreter {
             borrow_guards: self.borrow_guards.clone(),
             sanitized_paths: self.sanitized_paths.clone(),
             dropped_ptrs: self.dropped_ptrs.clone(),
+            loop_variables: self.loop_variables.clone(),
             in_loop: self.in_loop,
             if_guard: self.if_guard.clone(),
             early_exit: self.early_exit,
@@ -119,6 +123,7 @@ impl AbstractInterpreter {
         self.lock_guards.clear();
         self.borrow_guards.clear();
         self.in_loop = false;
+        self.loop_variables.clear();
     }
 
     pub fn mark_early_exit(&mut self) {
@@ -171,6 +176,7 @@ impl AbstractInterpreter {
                 self.dropped_ptrs.extend(snapshot.dropped_ptrs);
             } else {
                 self.dropped_ptrs = snapshot.dropped_ptrs;
+            self.loop_variables = snapshot.loop_variables;
             }
             self.in_loop = snapshot.in_loop;
             self.if_guard = snapshot.if_guard;
@@ -426,6 +432,16 @@ impl AbstractInterpreter {
 
     pub fn in_loop(&self) -> bool {
         self.in_loop
+    }
+
+    pub fn bind_loop_variable(&mut self, name: &str) {
+        if !name.is_empty() && !self.loop_variables.iter().any(|value| value == name) {
+            self.loop_variables.push(name.to_owned());
+        }
+    }
+
+    pub fn loop_variables(&self) -> &[String] {
+        &self.loop_variables
     }
 
     pub fn has_held_locks(&self) -> bool {

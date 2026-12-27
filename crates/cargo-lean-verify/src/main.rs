@@ -1,10 +1,11 @@
 use anyhow::Result;
 use clap::Parser;
-use lean_verify::core::{AnalysisIssue, ThreatModelSummary, VerificationObligation, VerificationReport};
-use lean_verify::{cache, contract, diagnostics, lean, mir, rustc, vcg};
+use lean_verify::core::{AnalysisIssue, Suggestion, TempTestStatus, ThreatModelSummary, VerificationObligation, VerificationReport};
+use lean_verify::{cache, contract, diagnostics, lean, mir, perf, rustc, temp_tests, vcg};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(name = "cargo-lean-verify", about = "Verify Rust contracts using MIR-derived obligations, SMT, and Lean")]
@@ -31,12 +32,18 @@ struct Args {
     /// Print only failed checks and blocking errors (omits passing and unproven sections).
     #[arg(long, default_value_t = false)]
     failed_only: bool,
-    /// Fail the run if unannotated `unsafe`, `transmute`, `extern "C"`, or raw pointers are found.
+    /// Fail the run if unannotated `unsafe`, `asm!`, `transmute`, or `extern` blocks are found.
     #[arg(long, default_value_t = false)]
     deny_unsafe: bool,
     /// Treat all warnings (including unconfirmed checks and unsafe) as errors, like `clippy -D warnings`.
     #[arg(long = "deny-warnings", short = 'D', default_value_t = false)]
     deny_warnings: bool,
+    /// Generate and run temporary tests for the reported unchecked boundaries.
+    #[arg(long, default_value_t = false)]
+    temp_tests: bool,
+    /// Like `--temp-tests`, but leave the generated workspace on disk and print its path.
+    #[arg(long, default_value_t = false)]
+    keep_temp_tests: bool,
     /// Extra arguments forwarded to `cargo check`, for example `--all-targets` or `--features foo`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     cargo_args: Vec<String>,
@@ -48,7 +55,22 @@ fn parse_args() -> Args {
     if raw.get(1).is_some_and(|arg| arg == "lean-verify") {
         raw.remove(1);
     }
-    Args::parse_from(raw)
+    let mut args = Args::parse_from(raw);
+    // Everything after the first forwarded argument lands in `cargo_args`, so
+    // `cargo lean-verify --workspace --temp-tests` would hand the flag to Cargo.
+    args.cargo_args.retain(|arg| match arg.as_str() {
+        "--temp-tests" => {
+            args.temp_tests = true;
+            false
+        }
+        "--keep-temp-tests" => {
+            args.keep_temp_tests = true;
+            false
+        }
+        _ => true,
+    });
+    args.temp_tests |= args.keep_temp_tests;
+    args
 }
 
 fn main() -> Result<()> {
@@ -109,29 +131,30 @@ fn main() -> Result<()> {
     let mut abstractly_proven = 0;
     let mut abstractly_proven_by_category = BTreeMap::new();
     let mut assumptions = Vec::new();
+    let mut loop_work = Vec::new();
     let analyze_opts = mir::AnalyzeOptions {
         include_tests: args.include_tests,
         deny_unsafe: args.deny_unsafe,
     };
-    for file in rustc::rust_files_with_options(&metadata, &args.cargo_args, args.include_tests) {
-        let analysis = mir::analyze_with_options(&file, analyze_opts);
+    let files = rustc::rust_files_with_options(&metadata, &args.cargo_args, args.include_tests);
+    for file in &files {
+        let analysis = mir::analyze_with_options(file, analyze_opts);
+        if let Ok(source) = std::fs::read_to_string(file) {
+            loop_work.extend(perf::candidates(&source).into_iter().map(|c| (file.clone(), c)));
+        }
         obligations.extend(analysis.obligations.into_iter().map(contract::normalize));
         issues.extend(analysis.issues);
         assumptions.extend(analysis.assumptions);
         abstractly_proven += analysis.abstractly_proven;
         for (category, count) in analysis.abstractly_proven_by_category { *abstractly_proven_by_category.entry(category).or_default() += count; }
     }
+    let (performance, issues): (Vec<_>, Vec<_>) = issues.into_iter().partition(AnalysisIssue::is_performance);
+    let suggestions = suggestions(performance, loop_work, &args.lean);
     let groups = vcg::group_compatible(obligations);
     let total = groups.iter().map(Vec::len).sum();
     let unchecked_boundaries: Vec<String> = issues
         .iter()
-        .filter(|i| {
-            i.unsupported
-                || matches!(
-                    i.category.as_str(),
-                    "lean_proof_hole" | "uninit_ub_risk" | "unchecked_ub_risk" | "dropped_ptr_reuse" | "mmio_volatile_bounds_risk"
-                )
-        })
+        .filter(|i| i.is_unchecked_boundary())
         .map(|i| format!("{} [{}]: {}", i.id, i.category, i.message))
         .collect();
     let mut proven_claims: Vec<String> = abstractly_proven_by_category
@@ -175,6 +198,8 @@ fn main() -> Result<()> {
         assumptions,
         unchecked_boundaries,
         threat_model,
+        temp_tests: Vec::new(),
+        suggestions,
     };
     let mut lean_pending = Vec::new();
     for group in groups {
@@ -263,6 +288,17 @@ fn main() -> Result<()> {
     if report.cached > 0 {
         report.proven_claims.push(format!("lean_cached:{} obligation(s)", report.cached));
     }
+    if args.temp_tests {
+        let boundaries: Vec<&AnalysisIssue> = report.issues.iter().filter(|i| i.is_unchecked_boundary()).collect();
+        let plan = temp_tests::plan(&files, &boundaries);
+        eprintln!("lean-verify: running {} temporary test(s) for {} unchecked boundary/boundaries", plan.tests.len(), boundaries.len());
+        let options = temp_tests::Options { keep: args.keep_temp_tests, timeout: Duration::from_secs(10) };
+        let outcome = temp_tests::run(&metadata, &args.cargo_args, plan, &options)?;
+        report.temp_tests = outcome.results;
+        if let Some(path) = outcome.kept_at {
+            eprintln!("lean-verify: temporary tests kept in {}", path.display());
+        }
+    }
     if let Some(jsonl_path) = &args.jsonl {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -284,16 +320,58 @@ fn main() -> Result<()> {
     } else {
         diagnostics::print_report_with_options(&report, args.verbose);
     }
+    if args.temp_tests && !args.json {
+        print!("{}", diagnostics::format_temp_tests(&report.temp_tests, args.failed_only));
+    }
     if lean_missing && blocking_unproven > 0 {
         anyhow::bail!("Lean is not installed or is not available on PATH");
     }
     let has_blocking = report.issues.iter().any(|issue| issue.blocking);
     let has_any_issue = !report.issues.is_empty();
+    let crashes = report.temp_tests.iter().filter(|t| t.status == TempTestStatus::Crashed).count();
+    if crashes > 0 {
+        anyhow::bail!("{crashes} temporary test(s) crashed on an unchecked boundary");
+    }
     if report.failures.is_empty() && blocking_unproven == 0 && !has_blocking && (!args.deny_warnings || !has_any_issue) {
         Ok(())
     } else {
         anyhow::bail!("verification incomplete")
     }
+}
+
+/// Lets Lean confirm what it can; confirmed suggestions replace the matching heuristic hint.
+fn suggestions(heuristics: Vec<AnalysisIssue>, loop_work: Vec<(PathBuf, perf::Candidate)>, lean: &str) -> Vec<Suggestion> {
+    let (files, candidates): (Vec<PathBuf>, Vec<perf::Candidate>) = loop_work.into_iter().unzip();
+    let confirmed = perf::confirm(&candidates, lean).unwrap_or_default();
+    let confirmed: Vec<(&PathBuf, &perf::Candidate)> = confirmed.into_iter().map(|i| (&files[i], &candidates[i])).collect();
+    let replaced = |issue: &AnalysisIssue| {
+        confirmed.iter().any(|(file, c)| {
+            issue.category == c.category
+                && (c.statement_line..=c.line).any(|line| issue.id == format!("{}:{line}", file.display()))
+        })
+    };
+    let rest = heuristics.iter().filter(|issue| !replaced(issue)).map(|issue| Suggestion {
+        id: issue.id.clone(),
+        category: issue.category.clone(),
+        function: issue.function.clone(),
+        message: issue.message.clone(),
+        remediation: issue.remediation.clone().unwrap_or_default(),
+        source: issue.source.clone(),
+        confirmed: false,
+    });
+    confirmed
+        .iter()
+        .map(|(file, c)| Suggestion {
+            id: format!("{}:{}", file.display(), c.line),
+            category: c.category.to_owned(),
+            function: c.function.clone(),
+            message: "gives the same result on every iteration of the loop".to_owned(),
+            remediation: "compute it once before the loop".to_owned(),
+            source: c.expression.clone(),
+            confirmed: true,
+        })
+        .chain(rest)
+        .collect()
 }
 
 fn obligation_category(obligation: &VerificationObligation) -> String {

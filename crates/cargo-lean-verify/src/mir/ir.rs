@@ -12,6 +12,7 @@ pub enum MirExpr {
     Binary { op: char, left: Box<MirExpr>, right: Box<MirExpr> },
     Compare { op: String, left: Box<MirExpr>, right: Box<MirExpr> },
     If { cond: Box<MirExpr>, then_branch: Box<MirExpr>, else_branch: Box<MirExpr> },
+    Call { name: String, args: Vec<MirExpr> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +224,10 @@ fn subst_expr(expr: &MirExpr, env: &std::collections::BTreeMap<String, MirExpr>)
             then_branch: Box::new(subst_expr(then_branch, env)),
             else_branch: Box::new(subst_expr(else_branch, env)),
         },
+        MirExpr::Call { name, args } => MirExpr::Call {
+            name: name.clone(),
+            args: args.iter().map(|arg| subst_expr(arg, env)).collect(),
+        },
     }
 }
 
@@ -275,6 +280,13 @@ impl MirExpr {
             Self::Compare { op, left, right } => format!("({} {} {})", left.to_lean(), op, right.to_lean()),
             Self::If { cond, then_branch, else_branch } => {
                 format!("(if {} then {} else {})", cond.to_lean(), then_branch.to_lean(), else_branch.to_lean())
+            }
+            Self::Call { name, args } => {
+                if args.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{} {}", name, args.iter().map(MirExpr::to_lean).collect::<Vec<_>>().join(" "))
+                }
             }
         }
     }
@@ -329,11 +341,48 @@ fn parse_expr(expression: &str) -> Option<MirExpr> {
             }
         }
     }
+    if let Some(open) = expr.find('(')
+        && expr.ends_with(')')
+        && has_matching_outer_parens(&expr[open..])
+    {
+        let name = expr[..open].trim();
+        if !name.is_empty() && name.chars().all(|character| character.is_ascii_alphanumeric() || character == '_' || character == ':') {
+            let args_str = &expr[open + 1..expr.len() - 1];
+            let args = if args_str.trim().is_empty() {
+                Vec::new()
+            } else {
+                split_top_level_args(args_str)
+                    .into_iter()
+                    .map(parse_expr)
+                    .collect::<Option<Vec<_>>>()?
+            };
+            return Some(MirExpr::Call { name: name.to_owned(), args });
+        }
+    }
     if !expr.is_empty() && expr.chars().all(|character| character.is_ascii_alphanumeric() || character == '_') {
         Some(MirExpr::Variable(expr.to_owned()))
     } else {
         None
     }
+}
+
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    for (idx, character) in s.char_indices() {
+        match character {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(s[start..idx].trim());
+                start = idx + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    args.push(s[start..].trim());
+    args
 }
 
 fn split_top_level_str<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
@@ -440,6 +489,10 @@ fn normalize_expr(expr: MirExpr) -> MirExpr {
                 _ => MirExpr::Compare { op, left: Box::new(l), right: Box::new(r) },
             }
         }
+        MirExpr::Call { name, args } => MirExpr::Call {
+            name,
+            args: args.into_iter().map(normalize_expr).collect(),
+        },
         MirExpr::If { cond, then_branch, else_branch } => {
             let c = normalize_expr(*cond);
             let t = normalize_expr(*then_branch);
@@ -494,6 +547,29 @@ fn spec_v2(x: i64, y: i64) -> i64 {
         let named = program.check_named_equiv_pairs();
         assert!(named.iter().any(|(b, v, eq, _)| b == "spec" && v == "spec_fast" && *eq));
         assert!(named.iter().any(|(b, v, eq, _)| b == "spec" && v == "spec_v2" && !*eq));
+    }
+
+    #[test]
+    fn detects_equivalent_wrappers_calling_the_same_function() {
+        let src = r#"
+fn shared(value: i64) -> i64 {
+    return value * 2;
+}
+fn first(input: i64) -> i64 {
+    return shared(input);
+}
+fn second(argument: i64) -> i64 {
+    return shared(argument);
+}
+fn different(input: i64) -> i64 {
+    return shared(input + 1);
+}
+"#;
+        let program = MirProgram::from_source(src);
+        let pairs = program.equivalent_pairs();
+        assert!(pairs.iter().any(|pair| pair == &("first".to_owned(), "second".to_owned())));
+        assert!(!pairs.iter().any(|pair| pair == &("first".to_owned(), "different".to_owned())));
+        assert!(program.to_lean().contains("shared input"));
     }
 
     #[test]
