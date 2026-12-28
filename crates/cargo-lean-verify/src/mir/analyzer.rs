@@ -222,6 +222,8 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
     let mut skip_depth: usize = 0;
     let mut allow_unsafe_pending = false;
     let mut allow_unsafe_depth: usize = 0;
+    let mut unsafe_pending = false;
+    let mut unsafe_depth: usize = 0;
     let mut pending_requires: Vec<String> = Vec::new();
     let mut pending_performance_suppressions: Vec<String> = Vec::new();
     // Most specific first; one line is reported once. Raw pointer types and
@@ -274,6 +276,20 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
         } else if allow_unsafe_pending && opens > 0 {
             allow_unsafe_depth = opens.saturating_sub(closes);
             allow_unsafe_pending = false;
+        }
+        let has_unsafe_kw = contains_keyword(&code, "unsafe");
+        let opens_unsafe_scope = has_unsafe_kw && !contains_keyword(&code, "impl") && !contains_keyword(&code, "trait");
+        let in_unsafe_context = unsafe_depth > 0 || opens_unsafe_scope || unsafe_pending;
+        if unsafe_depth > 0 {
+            unsafe_depth = unsafe_depth.saturating_add(opens).saturating_sub(closes);
+        } else if (unsafe_pending || opens_unsafe_scope) && opens > 0 {
+            unsafe_depth = opens.saturating_sub(closes);
+            unsafe_pending = false;
+        } else if opens_unsafe_scope && opens == 0 && !code.ends_with(';') {
+            unsafe_pending = true;
+        }
+        if unsafe_pending && closes > 0 {
+            unsafe_pending = false;
         }
         let is_fn_sig = extract_fn_name(&code).is_some();
         if let Some(name) = extract_fn_name(&code) {
@@ -361,7 +377,7 @@ pub fn analyze_source_with_options(path: &Path, source: &str, opts: AnalyzeOptio
                 apply_callee_summaries(&code, &fn_summaries, &mut abstract_state);
                 check_callee_requires(&code, trimmed, path, line_no, current_function.as_deref(), &fn_summaries, &mut abstract_state, &mut result.obligations, &mut result.issues, &mut result.abstractly_proven, &mut result.abstractly_proven_by_category);
                 let prev_issues = result.issues.len();
-                automatic_checks(&code, trimmed, path, line_no, current_function.as_deref(), current_async_function, nested_loop, in_loop_context, &pending_performance_suppressions, &mut abstract_state, &mut result.obligations, &mut result.issues, &mut result.abstractly_proven, &mut result.abstractly_proven_by_category);
+                automatic_checks(&code, trimmed, path, line_no, current_function.as_deref(), current_async_function, nested_loop, in_loop_context, in_unsafe_context, &pending_performance_suppressions, &mut abstract_state, &mut result.obligations, &mut result.issues, &mut result.abstractly_proven, &mut result.abstractly_proven_by_category);
                 pending_performance_suppressions.clear();
                 if let Some((cname, _, _)) = closure_info {
                     infer_implicit_requires(cname, &result.issues[prev_issues..], &mut fn_summaries);
@@ -476,6 +492,24 @@ fn contains_keyword(haystack: &str, keyword: &str) -> bool {
             return true;
         }
         start = abs + keyword.len();
+    }
+    false
+}
+
+fn contains_call(haystack: &str, name: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(name) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_idx = abs + name.len();
+        if before_ok && haystack[after_idx..].trim_start().starts_with('(') {
+            return true;
+        }
+        start = abs + name.len();
     }
     false
 }
@@ -616,7 +650,7 @@ fn check_callee_requires(
     proven: &mut usize,
     proven_by_category: &mut BTreeMap<String, usize>,
 ) {
-    let mut ctx = CheckCtx { path, line_no, function, raw_line, state, obligations, issues, proven, proven_by_category, performance_suppressions: &[] };
+    let mut ctx = CheckCtx { path, line_no, function, raw_line, in_unsafe_context: false, state, obligations, issues, proven, proven_by_category, performance_suppressions: &[] };
     for (callee, summary) in summaries {
         if summary.requires.is_empty() || !contains_keyword(code, callee) {
             continue;
@@ -690,9 +724,9 @@ fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
 /// are deliberately conservative: they identify paths that need a proof and
 /// leave the exact semantic obligation to the MIR/Lean backend.
 #[allow(clippy::too_many_arguments)]
-fn automatic_checks(code: &str, raw_line: &str, path: &Path, line_no: usize, function: Option<&str>, in_async_function: bool, nested_loop: bool, in_loop_context: bool, performance_suppressions: &[String], state: &mut AbstractInterpreter, obligations: &mut Vec<VerificationObligation>, issues: &mut Vec<AnalysisIssue>, proven: &mut usize, proven_by_category: &mut BTreeMap<String, usize>) {
+fn automatic_checks(code: &str, raw_line: &str, path: &Path, line_no: usize, function: Option<&str>, in_async_function: bool, nested_loop: bool, in_loop_context: bool, in_unsafe_context: bool, performance_suppressions: &[String], state: &mut AbstractInterpreter, obligations: &mut Vec<VerificationObligation>, issues: &mut Vec<AnalysisIssue>, proven: &mut usize, proven_by_category: &mut BTreeMap<String, usize>) {
     if code.starts_with("#[") || code.starts_with("#![") || code.starts_with("use ") { return; }
-    let mut ctx = CheckCtx { path, line_no, function, raw_line, state, obligations, issues, proven, proven_by_category, performance_suppressions };
+    let mut ctx = CheckCtx { path, line_no, function, raw_line, in_unsafe_context, state, obligations, issues, proven, proven_by_category, performance_suppressions };
     if code.contains(".unwrap()") || code.contains(".expect(") {
         let receiver = code.split(".unwrap()").next().or_else(|| code.split(".expect(").next()).and_then(|value| value.split_whitespace().last()).unwrap_or("");
         if ctx.state.proves_unwrap(receiver) {
@@ -1103,8 +1137,8 @@ fn check_security_guards(code: &str, ctx: &mut CheckCtx<'_>) {
     }
 
     // 5. Unchecked privilege-drop / chroot calls
-    for priv_call in ["setuid(", "setgid(", "chroot(", "prctl("] {
-        if code.contains(priv_call) {
+    for priv_call in ["setuid", "setgid", "chroot", "prctl"] {
+        if contains_call(code, priv_call) {
             let checked = code.contains('?')
                 || code.starts_with("if ")
                 || code.contains("match ")
@@ -1126,30 +1160,32 @@ fn check_security_guards(code: &str, ctx: &mut CheckCtx<'_>) {
     }
 
     // 6. LLVM UB traps: uninitialized memory & unchecked operations
-    if code.contains(".assume_init(")
-        || code.contains("assume_init_read(")
-        || code.contains("mem::zeroed(")
-        || code.contains("mem::zeroed::<")
-        || code.contains("mem::uninitialized(")
-    {
-        ctx.record_unproven(
-            "uninit_ub_risk",
-            "reading uninitialized or zeroed memory with invalid bit-patterns triggers LLVM UB",
-            "False",
-        );
-    }
-    if code.contains(".get_unchecked(")
-        || code.contains(".get_unchecked_mut(")
-        || code.contains(".unchecked_add(")
-        || code.contains(".unchecked_sub(")
-        || code.contains(".unchecked_mul(")
-        || code.contains("unreachable_unchecked(")
-    {
-        ctx.record_unproven(
-            "unchecked_ub_risk",
-            "unchecked indexing/arithmetic or unreachable_unchecked triggers LLVM UB if precondition fails",
-            "False",
-        );
+    if ctx.in_unsafe_context {
+        if code.contains(".assume_init(")
+            || contains_call(code, "assume_init_read")
+            || code.contains("mem::zeroed(")
+            || code.contains("mem::zeroed::<")
+            || code.contains("mem::uninitialized(")
+        {
+            ctx.record_unproven(
+                "uninit_ub_risk",
+                "reading uninitialized or zeroed memory with invalid bit-patterns triggers LLVM UB",
+                "False",
+            );
+        }
+        if code.contains(".get_unchecked(")
+            || code.contains(".get_unchecked_mut(")
+            || code.contains(".unchecked_add(")
+            || code.contains(".unchecked_sub(")
+            || code.contains(".unchecked_mul(")
+            || contains_call(code, "unreachable_unchecked")
+        {
+            ctx.record_unproven(
+                "unchecked_ub_risk",
+                "unchecked indexing/arithmetic or unreachable_unchecked triggers LLVM UB if precondition fails",
+                "False",
+            );
+        }
     }
 
     // 7. HTTPS/TLS & network port security
@@ -1218,6 +1254,7 @@ struct CheckCtx<'a> {
     line_no: usize,
     function: Option<&'a str>,
     raw_line: &'a str,
+    in_unsafe_context: bool,
     state: &'a mut AbstractInterpreter,
     obligations: &'a mut Vec<VerificationObligation>,
     issues: &'a mut Vec<AnalysisIssue>,
@@ -2055,6 +2092,59 @@ unsafe fn ub_traps(buf: &[u8], i: usize, a: u32, b: u32) -> u32 {
         let cats: Vec<&str> = analysis.issues.iter().map(|i| i.category.as_str()).collect();
         assert!(cats.contains(&"uninit_ub_risk"), "missing uninit_ub_risk in {cats:?}");
         assert!(cats.contains(&"unchecked_ub_risk"), "missing unchecked_ub_risk in {cats:?}");
+    }
+
+    #[test]
+    fn ignores_safe_get_unchecked_method_outside_unsafe() {
+        let safe_src = r#"
+struct SafeMap;
+impl SafeMap {
+    fn get_unchecked(&self, k: usize) -> usize { k }
+}
+fn caller(m: &SafeMap) -> usize {
+    m.get_unchecked(0)
+}
+"#;
+        let safe_analysis = analyze_source(Path::new("safe_get.rs"), safe_src);
+        assert!(
+            !safe_analysis.issues.iter().any(|i| i.category == "unchecked_ub_risk"),
+            "safe method named get_unchecked should not be flagged: {:?}",
+            safe_analysis.issues
+        );
+
+        let unsafe_block_src = r#"
+fn caller(buf: &[u8], i: usize) -> u8 {
+    unsafe {
+        *buf.get_unchecked(i)
+    }
+}
+"#;
+        let unsafe_analysis = analyze_source(Path::new("unsafe_get.rs"), unsafe_block_src);
+        assert!(
+            unsafe_analysis.issues.iter().any(|i| i.category == "unchecked_ub_risk"),
+            "unsafe block get_unchecked should be flagged: {:?}",
+            unsafe_analysis.issues
+        );
+    }
+
+    #[test]
+    fn ignores_prefixed_priv_drop_and_ub_helper_names() {
+        let src = r#"
+fn mock_setuid(_id: u32) {}
+fn test_chroot(_p: &str) {}
+unsafe fn my_unreachable_unchecked() {}
+fn caller() {
+    mock_setuid(0);
+    test_chroot("/");
+    unsafe { my_unreachable_unchecked(); }
+}
+"#;
+        let analysis = analyze_source(Path::new("prefixed_helpers.rs"), src);
+        assert!(
+            !analysis.issues.iter().any(|i| matches!(i.category.as_str(), "unchecked_priv_drop" | "unchecked_ub_risk")),
+            "prefixed helper names should not be flagged: {:?}",
+            analysis.issues
+        );
     }
 
     #[test]
